@@ -130,7 +130,62 @@ mod tests {
         assert_eq!(report.total_files, 1);
         assert_eq!(report.total_size_bytes, 2048);
         assert_eq!(report.records.len(), 1);
+
+        let record = &report.records[0];
+
+        assert_eq!(record.filename, "photo.jpg");
+        assert_eq!(record.format, "JPEG");
+        assert_eq!(record.size_bytes, 2048);
+        assert_eq!(record.output_path, "/tmp/recovered/photo.jpg");
+        assert_eq!(record.source_image, "/tmp/disk.img");
+        assert_eq!(record.source_offset, Some(4096));
+        assert_eq!(record.source_cluster, None);
+        assert_eq!(record.method, RecoveryMethod::DeepRecovery);
+        assert!(record.recovered_at > 0);
+        assert!(report.generated_at > 0);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn aggregates_multiple_recovery_records() {
+        let directory = temporary_directory();
+
+        let records = vec![
+            RecoveryRecord::new(
+                "/tmp/recovered/photo.jpg",
+                "/tmp/disk.img",
+                "JPEG",
+                2048,
+                Some(4096),
+                None,
+                RecoveryMethod::DeepRecovery,
+            ),
+            RecoveryRecord::new(
+                "/tmp/recovered/document.pdf",
+                "/tmp/disk.img",
+                "PDF",
+                4096,
+                Some(8192),
+                None,
+                RecoveryMethod::DeepRecovery,
+            ),
+        ];
+
+        let path = write_report(&directory, &records).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        let report: RecoveryReport = serde_json::from_str(&content).unwrap();
+
+        assert_eq!(report.total_files, 2);
+        assert_eq!(report.total_size_bytes, 6144);
+        assert_eq!(report.records.len(), 2);
+
         assert_eq!(report.records[0].filename, "photo.jpg");
+        assert_eq!(report.records[1].filename, "document.pdf");
+
+        assert_eq!(report.records[0].source_offset, Some(4096));
+        assert_eq!(report.records[1].source_offset, Some(8192));
 
         let _ = fs::remove_dir_all(directory);
     }
