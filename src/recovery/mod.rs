@@ -1,3 +1,4 @@
+pub mod history;
 pub mod metadata;
 pub mod report;
 

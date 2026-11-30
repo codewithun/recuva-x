@@ -114,7 +114,11 @@ fn handle_selection(selection: usize) -> Result<bool> {
 
         6 => {
             println!("{}", "\nRecovery History".bright_cyan());
-            println!("Recovery history is not implemented yet.");
+
+            if let Err(error) = recovery::history::run() {
+                eprintln!("{} {error:#}", "[ERROR]".bright_red().bold());
+            }
+
             pause()?;
         }
 
