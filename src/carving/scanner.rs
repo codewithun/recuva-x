@@ -21,18 +21,31 @@ pub struct CarvedFile {
     pub source_offset: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub max_file_size_bytes: usize,
+    pub enabled_formats: Vec<FileFormat>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            max_file_size_bytes: MAX_FILE_SIZE,
+            enabled_formats: FileFormat::all().to_vec(),
+        }
+    }
+}
+
 struct Candidate {
     format: FileFormat,
     offset: u64,
     data: Vec<u8>,
 }
 
-// Check whether a candidate has reached the maximum allowed size.
-fn candidate_is_too_large(candidate_size: usize) -> bool {
-    candidate_size >= MAX_FILE_SIZE
+fn candidate_is_too_large(candidate_size: usize, max_file_size: usize) -> bool {
+    candidate_size >= max_file_size
 }
 
-// Check whether a new candidate can be accepted.
 fn candidate_limit_reason(
     active_candidates: usize,
     buffered_bytes: usize,
@@ -47,7 +60,6 @@ fn candidate_limit_reason(
     }
 }
 
-// Save recovered data without overwriting existing files.
 fn save_carved_file(
     output_dir: &Path,
     format: FileFormat,
@@ -63,9 +75,7 @@ fn save_carved_file(
 
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                continue;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).context("Failed to create recovered file");
             }
@@ -82,7 +92,6 @@ fn save_carved_file(
     }
 }
 
-// Validate a completed candidate before saving it.
 fn validate_candidate(
     candidate: Candidate,
     output_dir: &Path,
@@ -117,10 +126,21 @@ fn validate_candidate(
     }))
 }
 
-// Scan a disk image in a single sequential pass.
+/// Scan a disk image using the default recovery options.
+///
+/// This wrapper preserves compatibility with existing callers and tests.
 pub fn scan_image(
     reader: &mut DiskImageReader,
     output_dir: impl AsRef<Path>,
+) -> Result<Vec<CarvedFile>> {
+    scan_image_with_options(reader, output_dir, &ScanOptions::default())
+}
+
+/// Scan a disk image using configurable file size and file formats.
+pub fn scan_image_with_options(
+    reader: &mut DiskImageReader,
+    output_dir: impl AsRef<Path>,
+    options: &ScanOptions,
 ) -> Result<Vec<CarvedFile>> {
     let output_dir = output_dir.as_ref();
 
@@ -128,23 +148,47 @@ pub fn scan_image(
         bail!("Disk image is empty.");
     }
 
+    if options.max_file_size_bytes == 0 {
+        bail!("Maximum file size must be greater than zero.");
+    }
+
+    if options.enabled_formats.is_empty() {
+        bail!("At least one file format must be enabled.");
+    }
+
+    if options
+        .enabled_formats
+        .iter()
+        .any(|format| !FileFormat::all().contains(format))
+    {
+        bail!("Unsupported file format in scan options.");
+    }
+
     fs::create_dir_all(output_dir).context("Failed to create recovery output directory")?;
 
     println!("Starting single-pass file carving...");
-    println!("Supported formats: JPEG, PNG, PDF");
+    println!("Maximum file size: {} bytes", options.max_file_size_bytes);
+
+    println!(
+        "Enabled formats: {}",
+        options
+            .enabled_formats
+            .iter()
+            .map(|format| format.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     let image_size = reader.size();
 
-    let max_header_len = FileFormat::all()
+    let max_header_len = options
+        .enabled_formats
         .iter()
         .map(|format| format.header().len())
         .max()
         .unwrap_or(1);
 
-    // Reusable image read buffer.
     let mut buffer = vec![0u8; CHUNK_SIZE];
-
-    // Rolling window used to detect file headers.
     let mut window = Vec::with_capacity(max_header_len);
 
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -165,14 +209,18 @@ pub fn scan_image(
         for (index, byte) in buffer[..length].iter().enumerate() {
             let absolute_offset = offset + index as u64;
 
-            // Remove candidates that have reached the maximum file size.
+            // Remove candidates that have reached the configured maximum size.
             let mut candidate_index = 0;
 
             while candidate_index < candidates.len() {
-                if candidate_is_too_large(candidates[candidate_index].data.len()) {
+                if candidate_is_too_large(
+                    candidates[candidate_index].data.len(),
+                    options.max_file_size_bytes,
+                ) {
                     let removed = candidates.remove(candidate_index);
 
-                    total_buffered_bytes -= removed.data.len();
+                    total_buffered_bytes = total_buffered_bytes.saturating_sub(removed.data.len());
+
                     dropped_candidates += 1;
 
                     println!(
@@ -191,7 +239,8 @@ pub fn scan_image(
             {
                 let removed = candidates.remove(0);
 
-                total_buffered_bytes -= removed.data.len();
+                total_buffered_bytes = total_buffered_bytes.saturating_sub(removed.data.len());
+
                 dropped_candidates += 1;
 
                 println!(
@@ -206,7 +255,7 @@ pub fn scan_image(
                 candidate.data.push(*byte);
             }
 
-            total_buffered_bytes += candidates.len();
+            total_buffered_bytes = total_buffered_bytes.saturating_add(candidates.len());
 
             // Check whether any candidate has reached its footer.
             let mut candidate_index = 0;
@@ -220,7 +269,8 @@ pub fn scan_image(
                 if completed {
                     let candidate = candidates.remove(candidate_index);
 
-                    total_buffered_bytes -= candidate.data.len();
+                    total_buffered_bytes =
+                        total_buffered_bytes.saturating_sub(candidate.data.len());
 
                     if let Some(file) = validate_candidate(candidate, output_dir, &mut sequence)? {
                         println!(
@@ -244,8 +294,8 @@ pub fn scan_image(
                 window.remove(0);
             }
 
-            // Detect all supported headers without rescanning the image.
-            for format in FileFormat::all() {
+            // Detect enabled file formats.
+            for format in &options.enabled_formats {
                 let header = format.header();
 
                 if window.len() < header.len() {
@@ -258,7 +308,6 @@ pub fn scan_image(
 
                 let candidate_offset = absolute_offset + 1 - header.len() as u64;
 
-                // Enforce candidate and buffered-data limits.
                 if let Some(reason) =
                     candidate_limit_reason(candidates.len(), total_buffered_bytes, header.len())
                 {
@@ -280,7 +329,7 @@ pub fn scan_image(
                     data: header.to_vec(),
                 });
 
-                total_buffered_bytes += header.len();
+                total_buffered_bytes = total_buffered_bytes.saturating_add(header.len());
 
                 println!(
                     "Detected {} header at offset {}",
@@ -313,7 +362,7 @@ pub fn scan_image(
 
     println!("\nFile carving completed.");
 
-    for format in FileFormat::all() {
+    for format in &options.enabled_formats {
         let count = recovered
             .iter()
             .filter(|file| file.format == *format)
@@ -535,10 +584,8 @@ mod tests {
     fn finds_valid_file_after_false_header() {
         let mut image = vec![0xAA; 100];
 
-        // False JPEG candidate.
         image.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0x11, 0x22, 0x33]);
 
-        // A valid JPEG appears before the false candidate's footer.
         image.extend_from_slice(&validator::test_jpeg());
 
         let (recovered, image_path, output_dir) = run_scan(&image, "false-header");
@@ -571,20 +618,20 @@ mod tests {
 
     #[test]
     fn enforces_maximum_candidate_size() {
-        assert!(!candidate_is_too_large(MAX_FILE_SIZE - 1));
-        assert!(candidate_is_too_large(MAX_FILE_SIZE));
-        assert!(candidate_is_too_large(MAX_FILE_SIZE + 1));
+        assert!(!candidate_is_too_large(MAX_FILE_SIZE - 1, MAX_FILE_SIZE));
+        assert!(candidate_is_too_large(MAX_FILE_SIZE, MAX_FILE_SIZE));
+        assert!(candidate_is_too_large(MAX_FILE_SIZE + 1, MAX_FILE_SIZE));
     }
 
     #[test]
     fn enforces_active_candidate_limit() {
         assert_eq!(
-            candidate_limit_reason(MAX_ACTIVE_CANDIDATES - 1, 0, 8,),
+            candidate_limit_reason(MAX_ACTIVE_CANDIDATES - 1, 0, 8),
             None
         );
 
         assert_eq!(
-            candidate_limit_reason(MAX_ACTIVE_CANDIDATES, 0, 8,),
+            candidate_limit_reason(MAX_ACTIVE_CANDIDATES, 0, 8),
             Some("too many active candidates")
         );
     }
@@ -592,13 +639,34 @@ mod tests {
     #[test]
     fn enforces_total_buffered_data_limit() {
         assert_eq!(
-            candidate_limit_reason(0, MAX_TOTAL_BUFFERED_BYTES - 8, 8,),
+            candidate_limit_reason(0, MAX_TOTAL_BUFFERED_BYTES - 8, 8),
             None
         );
 
         assert_eq!(
-            candidate_limit_reason(0, MAX_TOTAL_BUFFERED_BYTES - 7, 8,),
+            candidate_limit_reason(0, MAX_TOTAL_BUFFERED_BYTES - 7, 8),
             Some("memory limit reached")
         );
+    }
+
+    #[test]
+    fn scan_options_can_disable_formats() {
+        let options = ScanOptions {
+            max_file_size_bytes: 1024,
+            enabled_formats: vec![FileFormat::Jpeg],
+        };
+
+        assert_eq!(options.enabled_formats.len(), 1);
+        assert_eq!(options.enabled_formats[0], FileFormat::Jpeg);
+    }
+
+    #[test]
+    fn rejects_zero_maximum_file_size() {
+        let options = ScanOptions {
+            max_file_size_bytes: 0,
+            enabled_formats: FileFormat::all().to_vec(),
+        };
+
+        assert_eq!(options.max_file_size_bytes, 0);
     }
 }

@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use dialoguer::{Input, Select, theme::ColorfulTheme};
 use std::path::{Path, PathBuf};
 
+use crate::config::{Settings, load_settings};
 use crate::disk::reader::DiskImageReader;
 use crate::filesystem::{
     detector::{self, FileSystem},
@@ -60,10 +61,11 @@ fn discover_fat32_partitions(reader: &mut DiskImageReader) -> Result<Vec<Partiti
     Ok(candidates)
 }
 
-fn output_directory() -> Result<PathBuf> {
+/// Ask for the output directory using the configured default.
+fn output_directory(settings: &Settings) -> Result<PathBuf> {
     let path: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt("Recovery output directory")
-        .default("recovered".to_string())
+        .default(settings.quick_recovery_directory.clone())
         .interact_text()?;
 
     let path = PathBuf::from(path.trim());
@@ -93,8 +95,9 @@ fn recover_single_file(
     reader: &mut Fat32ClusterReader<'_>,
     entry: &DirectoryEntry,
     source_image: &Path,
+    settings: &Settings,
 ) -> Result<()> {
-    let output = output_directory()?;
+    let output = output_directory(settings)?;
 
     let record = recovery::recover_file_with_metadata(reader, entry, &output, source_image)?;
 
@@ -111,8 +114,9 @@ fn recover_selected_directory(
     reader: &mut Fat32ClusterReader<'_>,
     entry: &DirectoryEntry,
     source_image: &Path,
+    settings: &Settings,
 ) -> Result<()> {
-    let output = output_directory()?.join(&entry.name);
+    let output = output_directory(settings)?.join(&entry.name);
 
     let records = recovery::recover_directory_with_metadata(
         reader,
@@ -133,8 +137,9 @@ fn recover_current_directory(
     reader: &mut Fat32ClusterReader<'_>,
     cluster: u32,
     source_image: &Path,
+    settings: &Settings,
 ) -> Result<()> {
-    let output = output_directory()?;
+    let output = output_directory(settings)?;
 
     let records =
         recovery::recover_directory_with_metadata(reader, cluster, &output, source_image)?;
@@ -151,6 +156,7 @@ fn browse_directory(
     reader: &mut Fat32ClusterReader<'_>,
     root_cluster: u32,
     source_image: &Path,
+    settings: &Settings,
 ) -> Result<()> {
     let mut stack = vec![(root_cluster, String::from("/"))];
 
@@ -190,7 +196,7 @@ fn browse_directory(
             .interact()?;
 
         if selection == 0 {
-            match recover_current_directory(reader, *current_cluster, source_image) {
+            match recover_current_directory(reader, *current_cluster, source_image, settings) {
                 Ok(()) => {}
                 Err(error) => eprintln!("\nRecovery failed: {error:#}"),
             }
@@ -214,7 +220,7 @@ fn browse_directory(
                     0 => {
                         stack.push((entry.first_cluster, entry.name.clone()));
                     }
-                    1 => match recover_selected_directory(reader, &entry, source_image) {
+                    1 => match recover_selected_directory(reader, &entry, source_image, settings) {
                         Ok(()) => {}
                         Err(error) => {
                             eprintln!("\nRecovery failed: {error:#}");
@@ -223,7 +229,7 @@ fn browse_directory(
                     _ => {}
                 }
             } else {
-                match recover_single_file(reader, &entry, source_image) {
+                match recover_single_file(reader, &entry, source_image, settings) {
                     Ok(()) => {}
                     Err(error) => {
                         eprintln!("\nRecovery failed: {error:#}");
@@ -249,6 +255,14 @@ fn browse_directory(
 
 pub fn run() -> Result<()> {
     println!("\n========== QUICK RECOVERY ==========");
+
+    // Load saved application settings.
+    let settings = load_settings()?;
+
+    println!(
+        "Default output directory: {}",
+        settings.quick_recovery_directory
+    );
 
     let image_path: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt("Enter disk image path")
@@ -295,7 +309,7 @@ pub fn run() -> Result<()> {
     println!("\nFAT32 partition selected.");
     println!("Root cluster: {root_cluster}");
 
-    browse_directory(&mut fat_reader, root_cluster, &source_image)?;
+    browse_directory(&mut fat_reader, root_cluster, &source_image, &settings)?;
 
     Ok(())
 }

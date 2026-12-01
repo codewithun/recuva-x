@@ -2,10 +2,12 @@ use anyhow::{Context, Result, bail};
 use dialoguer::{Input, theme::ColorfulTheme};
 use std::path::PathBuf;
 
+use crate::config::{Settings, load_settings};
 use crate::disk::reader::DiskImageReader;
 use crate::recovery::{RecoveryMethod, RecoveryRecord, write_report};
 
-use super::scanner;
+use super::scanner::{self, ScanOptions};
+use super::signatures::FileFormat;
 
 fn image_path() -> Result<PathBuf> {
     let path: String = Input::with_theme(&ColorfulTheme::default())
@@ -21,10 +23,10 @@ fn image_path() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn output_directory() -> Result<PathBuf> {
+fn output_directory(settings: &Settings) -> Result<PathBuf> {
     let path: String = Input::with_theme(&ColorfulTheme::default())
         .with_prompt("Recovery output directory")
-        .default("deep-recovered".to_string())
+        .default(settings.deep_recovery_directory.clone())
         .interact_text()?;
 
     let path = PathBuf::from(path.trim());
@@ -36,13 +38,59 @@ fn output_directory() -> Result<PathBuf> {
     Ok(path)
 }
 
+fn scan_options(settings: &Settings) -> Result<ScanOptions> {
+    let mut enabled_formats = Vec::new();
+
+    if settings.recover_jpeg {
+        enabled_formats.push(FileFormat::Jpeg);
+    }
+
+    if settings.recover_png {
+        enabled_formats.push(FileFormat::Png);
+    }
+
+    if settings.recover_pdf {
+        enabled_formats.push(FileFormat::Pdf);
+    }
+
+    if enabled_formats.is_empty() {
+        bail!("No recovery formats are enabled. Update your Recovery Settings.");
+    }
+
+    Ok(ScanOptions {
+        max_file_size_bytes: settings.max_file_size_bytes()?,
+        enabled_formats,
+    })
+}
+
 pub fn run() -> Result<()> {
     println!("\n========== DEEP RECOVERY ==========");
+
+    // Load application settings.
+    let settings = load_settings().context("Failed to load application settings")?;
+
+    let options = scan_options(&settings)?;
+
     println!("Supported formats: JPEG, PNG, PDF");
     println!("Disk image will be opened in read-only mode.");
+    println!("Maximum file size: {} MB", settings.max_file_size_mb);
+
+    println!("\nEnabled formats:");
+
+    if settings.recover_jpeg {
+        println!("- JPEG");
+    }
+
+    if settings.recover_png {
+        println!("- PNG");
+    }
+
+    if settings.recover_pdf {
+        println!("- PDF");
+    }
 
     let image_path = image_path()?;
-    let output_dir = output_directory()?;
+    let output_dir = output_directory(&settings)?;
 
     let mut reader = DiskImageReader::open(&image_path).context("Failed to open disk image")?;
 
@@ -52,7 +100,7 @@ pub fn run() -> Result<()> {
 
     println!("\nStarting deep recovery scan...");
 
-    let recovered = scanner::scan_image(&mut reader, &output_dir)?;
+    let recovered = scanner::scan_image_with_options(&mut reader, &output_dir, &options)?;
 
     println!("\n========== RECOVERY SUMMARY ==========");
 

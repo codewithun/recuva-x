@@ -1,4 +1,5 @@
 mod carving;
+mod config;
 mod devices;
 mod disk;
 mod filesystem;
@@ -16,7 +17,7 @@ fn print_banner() {
         "{}",
         r#"
 ██████╗ ███████╗ ██████╗██╗   ██╗██╗   ██╗ █████╗
-██╔══██╗██╔════╝██╔════╝██║   ██║██║   ██║██╔══██╗
+██╔══██╗██╔════╝╚════╝██║   ██║██║   ██║██╔══██╗
 ██████╔╝█████╗  ██║     ██║   ██║██║   ██║███████║
 ██╔══██╗██╔══╝  ██║     ██║   ██║██║   ██║██╔══██║
 ██║  ██║███████╗╚██████╗╚██████╔╝ ╚████╔╝ ██║  ██║
@@ -74,6 +75,7 @@ fn handle_selection(selection: usize) -> Result<bool> {
             if let Err(error) = recovery_cli::run() {
                 eprintln!("{} {error:#}", "[ERROR]".bright_red().bold());
             }
+
             pause()?;
         }
 
@@ -124,7 +126,11 @@ fn handle_selection(selection: usize) -> Result<bool> {
 
         7 => {
             println!("{}", "\nSettings".bright_cyan());
-            println!("Settings are not implemented yet.");
+
+            if let Err(error) = config::settings::run() {
+                eprintln!("{} {error:#}", "[ERROR]".bright_red().bold());
+            }
+
             pause()?;
         }
 
