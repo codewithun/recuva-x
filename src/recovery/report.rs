@@ -23,7 +23,7 @@ impl RecoveryReport {
             .fold(0u64, u64::saturating_add);
 
         Self {
-            schema_version: 1,
+            schema_version: 2,
             generated_at: current_timestamp(),
             total_files: records.len(),
             total_size_bytes,
@@ -82,7 +82,6 @@ pub fn write_report(output_dir: impl AsRef<Path>, records: &[RecoveryRecord]) ->
         if let Err(error) = result {
             drop(file);
             let _ = fs::remove_file(&path);
-
             return Err(error);
         }
 
@@ -93,14 +92,13 @@ pub fn write_report(output_dir: impl AsRef<Path>, records: &[RecoveryRecord]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::metadata::RecoveryMethod;
+    use crate::recovery::metadata::{RecoveryMethod, VerificationStatus};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn temporary_directory() -> PathBuf {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-
         std::env::temp_dir().join(format!("recuvax-report-test-{}-{id}", std::process::id()))
     }
 
@@ -114,6 +112,7 @@ mod tests {
             None,
             RecoveryMethod::DeepRecovery,
         )
+        .with_verification_status(VerificationStatus::Valid)
     }
 
     #[test]
@@ -126,7 +125,7 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         let report: RecoveryReport = serde_json::from_str(&content).unwrap();
 
-        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.schema_version, 2);
         assert_eq!(report.total_files, 1);
         assert_eq!(report.total_size_bytes, 2048);
         assert_eq!(report.records.len(), 1);
@@ -141,6 +140,7 @@ mod tests {
         assert_eq!(record.source_offset, Some(4096));
         assert_eq!(record.source_cluster, None);
         assert_eq!(record.method, RecoveryMethod::DeepRecovery);
+        assert_eq!(record.verification_status, VerificationStatus::Valid);
         assert!(record.recovered_at > 0);
         assert!(report.generated_at > 0);
 
@@ -152,15 +152,7 @@ mod tests {
         let directory = temporary_directory();
 
         let records = vec![
-            RecoveryRecord::new(
-                "/tmp/recovered/photo.jpg",
-                "/tmp/disk.img",
-                "JPEG",
-                2048,
-                Some(4096),
-                None,
-                RecoveryMethod::DeepRecovery,
-            ),
+            sample_record(),
             RecoveryRecord::new(
                 "/tmp/recovered/document.pdf",
                 "/tmp/disk.img",
@@ -169,23 +161,27 @@ mod tests {
                 Some(8192),
                 None,
                 RecoveryMethod::DeepRecovery,
-            ),
+            )
+            .with_verification_status(VerificationStatus::Unverified),
         ];
 
         let path = write_report(&directory, &records).unwrap();
-
         let content = fs::read_to_string(&path).unwrap();
         let report: RecoveryReport = serde_json::from_str(&content).unwrap();
 
         assert_eq!(report.total_files, 2);
         assert_eq!(report.total_size_bytes, 6144);
         assert_eq!(report.records.len(), 2);
-
         assert_eq!(report.records[0].filename, "photo.jpg");
         assert_eq!(report.records[1].filename, "document.pdf");
-
-        assert_eq!(report.records[0].source_offset, Some(4096));
-        assert_eq!(report.records[1].source_offset, Some(8192));
+        assert_eq!(
+            report.records[0].verification_status,
+            VerificationStatus::Valid
+        );
+        assert_eq!(
+            report.records[1].verification_status,
+            VerificationStatus::Unverified
+        );
 
         let _ = fs::remove_dir_all(directory);
     }
@@ -193,7 +189,6 @@ mod tests {
     #[test]
     fn does_not_overwrite_existing_report() {
         let directory = temporary_directory();
-
         fs::create_dir_all(&directory).unwrap();
 
         let original_path = directory.join("recovery-report.json");
@@ -202,7 +197,6 @@ mod tests {
         let path = write_report(&directory, &[sample_record()]).unwrap();
 
         assert_eq!(path.file_name().unwrap(), "recovery-report-000001.json");
-
         assert_eq!(fs::read(&original_path).unwrap(), b"ORIGINAL REPORT");
 
         let _ = fs::remove_dir_all(directory);
@@ -213,7 +207,6 @@ mod tests {
         let directory = temporary_directory();
 
         let path = write_report(&directory, &[]).unwrap();
-
         let content = fs::read_to_string(&path).unwrap();
         let report: RecoveryReport = serde_json::from_str(&content).unwrap();
 

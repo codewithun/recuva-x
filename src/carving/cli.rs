@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, bail};
-use dialoguer::{Input, theme::ColorfulTheme};
+use dialoguer::{Confirm, Input, theme::ColorfulTheme};
 use std::path::PathBuf;
 
 use crate::config::{Settings, load_settings};
 use crate::disk::reader::DiskImageReader;
-use crate::recovery::{RecoveryMethod, RecoveryRecord, write_report};
+use crate::recovery::{RecoveryMethod, RecoveryRecord, VerificationStatus, write_report};
 
-use super::scanner::{self, ScanOptions};
+use super::scanner::{self, CandidatePreview, ScanOptions};
 use super::signatures::FileFormat;
 
 fn image_path() -> Result<PathBuf> {
@@ -63,17 +63,39 @@ fn scan_options(settings: &Settings) -> Result<ScanOptions> {
     })
 }
 
+fn preview_candidate(candidate: &CandidatePreview) -> Result<bool> {
+    println!("\n========== RECOVERY PREVIEW ==========");
+    println!("Format       : {}", candidate.format.name());
+    println!("Size         : {} bytes", candidate.size);
+    println!("Source offset: {}", candidate.source_offset);
+    println!("Initial validation: PASSED");
+
+    let save = Confirm::with_theme(&ColorfulTheme::default())
+        .with_prompt("Save this recovered file?")
+        .default(true)
+        .interact()?;
+
+    Ok(save)
+}
+
+fn verification_label(status: VerificationStatus) -> &'static str {
+    match status {
+        VerificationStatus::Valid => "VALID",
+        VerificationStatus::Invalid => "INVALID",
+        VerificationStatus::Unverified => "UNVERIFIED",
+    }
+}
+
 pub fn run() -> Result<()> {
     println!("\n========== DEEP RECOVERY ==========");
 
-    // Load application settings.
     let settings = load_settings().context("Failed to load application settings")?;
-
     let options = scan_options(&settings)?;
 
     println!("Supported formats: JPEG, PNG, PDF");
     println!("Disk image will be opened in read-only mode.");
     println!("Maximum file size: {} MB", settings.max_file_size_mb);
+    println!("Post-recovery verification limit: 64 MB");
 
     println!("\nEnabled formats:");
 
@@ -99,15 +121,17 @@ pub fn run() -> Result<()> {
     println!("Output directory: {}", output_dir.display());
 
     println!("\nStarting deep recovery scan...");
+    println!("Valid candidates will be shown before they are saved.");
 
-    let recovered = scanner::scan_image_with_options(&mut reader, &output_dir, &options)?;
+    let recovered =
+        scanner::scan_image_with_preview(&mut reader, &output_dir, &options, preview_candidate)?;
 
     println!("\n========== RECOVERY SUMMARY ==========");
 
     let mut records = Vec::with_capacity(recovered.len());
 
     if recovered.is_empty() {
-        println!("No recoverable files found.");
+        println!("No files were saved.");
     } else {
         let total_size = recovered
             .iter()
@@ -123,20 +147,48 @@ pub fn run() -> Result<()> {
                 file.size
             );
 
-            records.push(RecoveryRecord::new(
-                &file.path,
-                &image_path,
-                file.format.name(),
-                file.size,
-                Some(file.source_offset),
-                None,
-                RecoveryMethod::DeepRecovery,
-            ));
+            println!(
+                "   Verification: {}",
+                verification_label(file.verification_status)
+            );
+
+            records.push(
+                RecoveryRecord::new(
+                    &file.path,
+                    &image_path,
+                    file.format.name(),
+                    file.size,
+                    Some(file.source_offset),
+                    None,
+                    RecoveryMethod::DeepRecovery,
+                )
+                .with_verification_status(file.verification_status),
+            );
         }
 
-        println!("\nTotal recovered files: {}", recovered.len());
-        println!("Total recovered size: {} bytes", total_size);
+        println!("\nTotal saved files: {}", recovered.len());
+        println!("Total saved size: {} bytes", total_size);
     }
+
+    let valid_count = recovered
+        .iter()
+        .filter(|file| file.verification_status == VerificationStatus::Valid)
+        .count();
+
+    let invalid_count = recovered
+        .iter()
+        .filter(|file| file.verification_status == VerificationStatus::Invalid)
+        .count();
+
+    let unverified_count = recovered
+        .iter()
+        .filter(|file| file.verification_status == VerificationStatus::Unverified)
+        .count();
+
+    println!("\nVerification summary:");
+    println!("VALID      : {valid_count}");
+    println!("INVALID    : {invalid_count}");
+    println!("UNVERIFIED : {unverified_count}");
 
     // Report failure must not invalidate successfully recovered files.
     match write_report(&output_dir, &records) {
