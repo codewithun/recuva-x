@@ -742,4 +742,114 @@ mod tests {
 
         assert_eq!(options.max_file_size_bytes, 0);
     }
+
+    #[test]
+    fn previews_valid_candidate_before_saving() {
+        use std::cell::Cell;
+
+        let image_path = temporary_path("preview-before-save-image");
+        let output_dir = temporary_path("preview-before-save-output");
+
+        fs::write(&image_path, validator::test_jpeg()).unwrap();
+
+        let mut reader = DiskImageReader::open(&image_path).unwrap();
+        let preview_called = Cell::new(false);
+
+        let options = ScanOptions {
+            max_file_size_bytes: MAX_FILE_SIZE,
+            enabled_formats: vec![FileFormat::Jpeg],
+        };
+
+        let recovered = scan_image_with_preview(&mut reader, &output_dir, &options, |candidate| {
+            assert_eq!(candidate.format, FileFormat::Jpeg);
+            assert_eq!(candidate.size, validator::test_jpeg().len());
+
+            // The output directory must still be empty during preview.
+            assert_eq!(fs::read_dir(&output_dir)?.count(), 0);
+
+            preview_called.set(true);
+            Ok(true)
+        })
+        .unwrap();
+
+        assert!(preview_called.get());
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].verification_status, VerificationStatus::Valid);
+
+        drop(reader);
+        cleanup(image_path, output_dir);
+    }
+
+    #[test]
+    fn skips_candidate_when_preview_is_rejected() {
+        let image_path = temporary_path("preview-rejected-image");
+        let output_dir = temporary_path("preview-rejected-output");
+
+        fs::write(&image_path, validator::test_jpeg()).unwrap();
+
+        let mut reader = DiskImageReader::open(&image_path).unwrap();
+
+        let options = ScanOptions {
+            max_file_size_bytes: MAX_FILE_SIZE,
+            enabled_formats: vec![FileFormat::Jpeg],
+        };
+
+        let recovered =
+            scan_image_with_preview(&mut reader, &output_dir, &options, |_| Ok(false)).unwrap();
+
+        assert!(recovered.is_empty());
+        assert_eq!(fs::read_dir(&output_dir).unwrap().count(), 0);
+
+        drop(reader);
+        cleanup(image_path, output_dir);
+    }
+
+    #[test]
+    fn marks_saved_file_as_valid() {
+        let (recovered, image_path, output_dir) =
+            run_scan(&validator::test_jpeg(), "verification-valid");
+
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].verification_status, VerificationStatus::Valid);
+
+        cleanup(image_path, output_dir);
+    }
+
+    #[test]
+    fn marks_invalid_saved_file_as_invalid() {
+        let path = temporary_path("verification-invalid");
+
+        fs::write(&path, b"not a valid JPEG file").unwrap();
+
+        let status = verify_saved_file(&path, FileFormat::Jpeg);
+
+        assert_eq!(status, VerificationStatus::Invalid);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn marks_missing_saved_file_as_unverified() {
+        let path = temporary_path("verification-missing");
+
+        let status = verify_saved_file(&path, FileFormat::Jpeg);
+
+        assert_eq!(status, VerificationStatus::Unverified);
+    }
+
+    #[test]
+    fn marks_large_file_as_unverified() {
+        let path = temporary_path("verification-large");
+
+        let file = fs::File::create(&path).unwrap();
+
+        file.set_len(MAX_VERIFY_FILE_SIZE + 1).unwrap();
+        drop(file);
+
+        let status = verify_saved_file(&path, FileFormat::Jpeg);
+
+        assert_eq!(status, VerificationStatus::Unverified);
+
+        fs::remove_file(path).unwrap();
+    }
 }
