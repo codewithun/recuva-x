@@ -65,7 +65,21 @@ fn handle_selection(selection: usize) -> Result<bool> {
 
         1 => {
             println!("{}", "\nDisk Analysis".bright_cyan());
-            println!("Disk analysis is not implemented yet.");
+
+            let path: String = Input::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter disk image path")
+                .interact_text()?;
+
+            match disk::analysis::analyze(&path) {
+                Ok(analysis) => {
+                    analysis.print_report("DISK ANALYSIS");
+                    println!("{}", "\nAnalysis completed.".bright_green());
+                }
+                Err(error) => {
+                    eprintln!("{} {error:#}", "[ERROR]".bright_red().bold());
+                }
+            }
+
             pause()?;
         }
 
