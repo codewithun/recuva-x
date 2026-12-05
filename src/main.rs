@@ -105,7 +105,15 @@ fn handle_selection(selection: usize) -> Result<bool> {
 
         4 => {
             println!("{}", "\nPartition Recovery".bright_cyan());
-            println!("Partition recovery is not implemented yet.");
+
+            let path: String = Input::with_theme(&ColorfulTheme::default())
+                .with_prompt("Enter disk image path")
+                .interact_text()?;
+
+            if let Err(error) = partition::recovery::run(&path) {
+                eprintln!("{} {error:#}", "[ERROR]".bright_red().bold());
+            }
+
             pause()?;
         }
 
