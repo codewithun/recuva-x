@@ -159,6 +159,19 @@ pub fn recover_directory_with_metadata(
     Ok(recovered_files)
 }
 
+fn create_recovery_subdirectory(parent: &Path, name: &str) -> Result<PathBuf> {
+    let output_path = parent.join(name);
+
+    fs::create_dir(&output_path).with_context(|| {
+        format!(
+            "Cannot create recovery directory {}; it may already exist",
+            output_path.display()
+        )
+    })?;
+
+    Ok(output_path)
+}
+
 fn recover_directory_recursive(
     reader: &mut Fat32ClusterReader<'_>,
     start_cluster: u32,
@@ -188,15 +201,12 @@ fn recover_directory_recursive(
             bail!("Invalid directory entry name");
         }
 
-        let output_path = output_dir.join(name);
-
         if entry.is_directory() {
             if entry.first_cluster < 2 {
                 bail!("Invalid directory cluster for {name}");
             }
 
-            fs::create_dir_all(&output_path)
-                .with_context(|| format!("Failed to create directory {name}"))?;
+            let output_path = create_recovery_subdirectory(output_dir, name)?;
 
             recover_directory_recursive(
                 reader,
@@ -329,5 +339,49 @@ mod tests {
         println!("Recovered {} files", recovered.len());
 
         let _ = fs::remove_dir_all(&output);
+    }
+
+    #[test]
+    fn creates_new_recovery_subdirectory() {
+        let root = std::env::temp_dir().join(format!(
+            "recuvax-create-directory-test-{}",
+            std::process::id()
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let result = create_recovery_subdirectory(&root, "Documents");
+
+        assert!(result.is_ok());
+        assert!(root.join("Documents").is_dir());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_existing_recovery_subdirectory_without_modifying_contents() {
+        let root = std::env::temp_dir().join(format!(
+            "recuvax-existing-directory-test-{}",
+            std::process::id()
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+
+        let existing_dir = root.join("Documents");
+        fs::create_dir_all(&existing_dir).unwrap();
+
+        let existing_file = existing_dir.join("important.txt");
+        fs::write(&existing_file, b"Do not overwrite this file").unwrap();
+
+        let result = create_recovery_subdirectory(&root, "Documents");
+
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&existing_file).unwrap(),
+            b"Do not overwrite this file"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

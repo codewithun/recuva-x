@@ -1,7 +1,10 @@
 use anyhow::{Context, Result};
-use dialoguer::{Input, Select, theme::ColorfulTheme};
+use dialoguer::{Select, theme::ColorfulTheme};
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use crate::config::load_settings;
 
 use super::report::RecoveryReport;
 
@@ -15,6 +18,34 @@ fn is_report_filename(name: &str) -> bool {
         || (name.starts_with("recovery-report-") && name.ends_with(".json"))
 }
 
+fn normalized_directory_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    let mut normalized = PathBuf::new();
+
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    Ok(normalized)
+}
+
 fn load_reports(directory: &Path) -> Result<(Vec<HistoryEntry>, Vec<String>)> {
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
@@ -24,7 +55,7 @@ fn load_reports(directory: &Path) -> Result<(Vec<HistoryEntry>, Vec<String>)> {
     }
 
     if !directory.is_dir() {
-        anyhow::bail!("History path is not a directory.");
+        anyhow::bail!("History path is not a directory: {}", directory.display());
     }
 
     let directory_entries = fs::read_dir(directory).context("Failed to read history directory")?;
@@ -66,7 +97,42 @@ fn load_reports(directory: &Path) -> Result<(Vec<HistoryEntry>, Vec<String>)> {
         match serde_json::from_str::<RecoveryReport>(&content) {
             Ok(report) => entries.push(HistoryEntry { path, report }),
             Err(error) => {
-                warnings.push(format!("{}: invalid report JSON: {error}", path.display()))
+                warnings.push(format!("{}: invalid report JSON: {error}", path.display()));
+            }
+        }
+    }
+
+    Ok((entries, warnings))
+}
+
+fn load_reports_from_directories(directories: &[PathBuf]) -> (Vec<HistoryEntry>, Vec<String>) {
+    let mut entries = Vec::new();
+    let mut warnings = Vec::new();
+    let mut visited = HashSet::new();
+
+    for directory in directories {
+        let normalized = match normalized_directory_path(directory) {
+            Ok(path) => path,
+            Err(error) => {
+                warnings.push(format!(
+                    "{}: failed to normalize directory: {error}",
+                    directory.display()
+                ));
+                continue;
+            }
+        };
+
+        if !visited.insert(normalized) {
+            continue;
+        }
+
+        match load_reports(directory) {
+            Ok((mut loaded, mut directory_warnings)) => {
+                entries.append(&mut loaded);
+                warnings.append(&mut directory_warnings);
+            }
+            Err(error) => {
+                warnings.push(format!("{}: {error:#}", directory.display()));
             }
         }
     }
@@ -78,7 +144,7 @@ fn load_reports(directory: &Path) -> Result<(Vec<HistoryEntry>, Vec<String>)> {
             .then_with(|| a.path.cmp(&b.path))
     });
 
-    Ok((entries, warnings))
+    (entries, warnings)
 }
 
 fn format_size(bytes: u64) -> String {
@@ -99,6 +165,45 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+fn format_timestamp(timestamp: u64) -> String {
+    let Ok(timestamp) = i64::try_from(timestamp) else {
+        return "Invalid timestamp".to_string();
+    };
+
+    let days = timestamp.div_euclid(86_400);
+    let seconds = timestamp.rem_euclid(86_400);
+
+    // Convert days since Unix epoch to a Gregorian calendar date.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+
+    let month_part = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_part + 2) / 5 + 1;
+
+    let month = if month_part < 10 {
+        month_part + 3
+    } else {
+        month_part - 9
+    };
+
+    if month <= 2 {
+        year += 1;
+    }
+
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let second = seconds % 60;
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
 fn method_name(method: super::metadata::RecoveryMethod) -> &'static str {
     match method {
         super::metadata::RecoveryMethod::QuickRecovery => "QUICK RECOVERY",
@@ -111,7 +216,7 @@ fn display_report(entry: &HistoryEntry) {
 
     println!("\n========== RECOVERY DETAILS ==========");
     println!("Report       : {}", entry.path.display());
-    println!("Generated at : Unix timestamp {}", report.generated_at);
+    println!("Generated at : {}", format_timestamp(report.generated_at));
     println!("Schema       : {}", report.schema_version);
     println!("Files        : {}", report.total_files);
     println!("Total size   : {}", format_size(report.total_size_bytes));
@@ -129,7 +234,8 @@ fn display_report(entry: &HistoryEntry) {
         println!("Output         : {}", record.output_path);
         println!("Source image   : {}", record.source_image);
         println!("Method         : {}", method_name(record.method));
-        println!("Recovered at   : Unix timestamp {}", record.recovered_at);
+        println!("Verification   : {:?}", record.verification_status);
+        println!("Recovered at   : {}", format_timestamp(record.recovered_at));
 
         match record.source_offset {
             Some(offset) => println!("Source offset  : {offset} bytes"),
@@ -145,20 +251,16 @@ fn display_report(entry: &HistoryEntry) {
 
 pub fn run() -> Result<()> {
     println!("\n========== RECOVERY HISTORY ==========");
-    println!("Searches for recovery-report*.json files.");
+    println!("Searching Quick and Deep Recovery directories from Settings.");
 
-    let directory: String = Input::with_theme(&ColorfulTheme::default())
-        .with_prompt("Recovery reports directory")
-        .default("recovered".to_string())
-        .interact_text()?;
+    let settings = load_settings()?;
 
-    let directory = PathBuf::from(directory.trim());
+    let directories = vec![
+        PathBuf::from(&settings.quick_recovery_directory),
+        PathBuf::from(&settings.deep_recovery_directory),
+    ];
 
-    if directory.as_os_str().is_empty() {
-        anyhow::bail!("History directory cannot be empty.");
-    }
-
-    let (entries, warnings) = load_reports(&directory)?;
+    let (entries, warnings) = load_reports_from_directories(&directories);
 
     for warning in &warnings {
         eprintln!("\n[WARNING] {warning}");
@@ -166,9 +268,15 @@ pub fn run() -> Result<()> {
 
     if entries.is_empty() {
         println!("\nNo valid recovery reports found.");
-        println!("Directory: {}", directory.display());
+
+        for directory in &directories {
+            println!("Directory: {}", directory.display());
+        }
+
         return Ok(());
     }
+
+    println!("\nFound {} recovery report(s).", entries.len());
 
     loop {
         let options: Vec<String> = entries
@@ -194,12 +302,12 @@ pub fn run() -> Result<()> {
                     report.total_files,
                     format_size(report.total_size_bytes),
                     source,
-                    report.generated_at
+                    format_timestamp(report.generated_at)
                 )
             })
             .collect();
 
-        let mut menu_options = options.clone();
+        let mut menu_options = options;
         menu_options.push("Back".to_string());
 
         println!("\n========== RECOVERY HISTORY ==========");
@@ -227,6 +335,35 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recovery::report::RecoveryReport;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        std::env::temp_dir().join(format!(
+            "recuvax-history-{label}-{}-{id}",
+            std::process::id()
+        ))
+    }
+
+    fn write_test_report(directory: &Path, generated_at: u64) {
+        fs::create_dir_all(directory).unwrap();
+
+        let report = RecoveryReport {
+            schema_version: 2,
+            generated_at,
+            total_files: 0,
+            total_size_bytes: 0,
+            records: Vec::new(),
+        };
+
+        let content = serde_json::to_string_pretty(&report).unwrap();
+
+        fs::write(directory.join("recovery-report.json"), content).unwrap();
+    }
 
     #[test]
     fn recognizes_report_filenames() {
@@ -245,13 +382,74 @@ mod tests {
     }
 
     #[test]
+    fn formats_unix_timestamps_as_utc() {
+        assert_eq!(format_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_timestamp(1_767_225_600), "2026-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn rejects_timestamp_outside_supported_range() {
+        assert_eq!(format_timestamp(u64::MAX), "Invalid timestamp");
+    }
+
+    #[test]
     fn handles_missing_directory() {
-        let path =
-            std::env::temp_dir().join(format!("recuva-history-missing-{}", std::process::id()));
+        let path = temporary_directory("missing");
 
         let (entries, warnings) = load_reports(&path).unwrap();
 
         assert!(entries.is_empty());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn loads_reports_from_multiple_directories() {
+        let quick = temporary_directory("quick");
+        let deep = temporary_directory("deep");
+
+        write_test_report(&quick, 100);
+        write_test_report(&deep, 200);
+
+        let (entries, warnings) = load_reports_from_directories(&[quick.clone(), deep.clone()]);
+
+        assert!(warnings.is_empty());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].report.generated_at, 200);
+        assert_eq!(entries[1].report.generated_at, 100);
+
+        let _ = fs::remove_dir_all(quick);
+        let _ = fs::remove_dir_all(deep);
+    }
+
+    #[test]
+    fn deduplicates_identical_directories() {
+        let directory = temporary_directory("duplicate");
+        write_test_report(&directory, 100);
+
+        let (entries, warnings) =
+            load_reports_from_directories(&[directory.clone(), directory.clone()]);
+
+        assert!(warnings.is_empty());
+        assert_eq!(entries.len(), 1);
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn reports_invalid_directory_without_aborting_other_directories() {
+        let invalid = temporary_directory("not-a-directory");
+        let valid = temporary_directory("valid");
+
+        fs::write(&invalid, b"not a directory").unwrap();
+        write_test_report(&valid, 100);
+
+        let (entries, warnings) = load_reports_from_directories(&[invalid.clone(), valid.clone()]);
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].report.generated_at, 100);
+        assert_eq!(warnings.len(), 1);
+
+        let _ = fs::remove_file(invalid);
+        let _ = fs::remove_dir_all(valid);
     }
 }
