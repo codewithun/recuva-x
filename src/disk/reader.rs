@@ -34,14 +34,20 @@ impl DiskImageReader {
         })
     }
 
-    pub fn read_into(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
-        let length = u64::try_from(buffer.len()).context("Requested read length is too large")?;
+    fn validate_read_range(&self, offset: u64, length: usize) -> Result<()> {
+        let length = u64::try_from(length).context("Requested read length is too large")?;
 
         let end = offset.checked_add(length).context("Read offset overflow")?;
 
         if end > self.size {
             bail!("Read operation exceeds image boundaries.");
         }
+
+        Ok(())
+    }
+
+    pub fn read_into(&mut self, offset: u64, buffer: &mut [u8]) -> Result<()> {
+        self.validate_read_range(offset, buffer.len())?;
 
         self.file
             .seek(SeekFrom::Start(offset))
@@ -55,7 +61,16 @@ impl DiskImageReader {
     }
 
     pub fn read_bytes(&mut self, offset: u64, length: usize) -> Result<Vec<u8>> {
-        let mut buffer = vec![0u8; length];
+        // Validate before allocating memory.
+        self.validate_read_range(offset, length)?;
+
+        let mut buffer = Vec::new();
+
+        buffer
+            .try_reserve_exact(length)
+            .context("Unable to allocate requested read buffer")?;
+
+        buffer.resize(length, 0);
 
         self.read_into(offset, &mut buffer)?;
 
@@ -83,15 +98,9 @@ impl DiskImageReader {
             .checked_mul(SECTOR_SIZE)
             .context("Sector offset overflow")?;
 
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .context("Failed to seek to requested sector")?;
-
         let mut buffer = [0u8; 512];
 
-        self.file
-            .read_exact(&mut buffer)
-            .context("Failed to read complete sector")?;
+        self.read_into(offset, &mut buffer)?;
 
         Ok(buffer)
     }
@@ -111,36 +120,56 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("recuvax-reader-test-{}-{id}", std::process::id()));
 
-        let mut file = File::create(&path).unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+
         file.write_all(b"0123456789ABCDEF").unwrap();
+        file.sync_all().unwrap();
 
         (path, file)
     }
 
     #[test]
     fn reads_into_reusable_buffer() {
-        let (path, _file) = create_test_image();
+        let (path, file) = create_test_image();
 
         let mut reader = DiskImageReader::open(&path).unwrap();
         let mut buffer = [0u8; 4];
 
         reader.read_into(4, &mut buffer).unwrap();
-
         assert_eq!(&buffer, b"4567");
 
         reader.read_into(8, &mut buffer).unwrap();
-
         assert_eq!(&buffer, b"89AB");
 
         drop(reader);
-        drop(_file);
+        drop(file);
 
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_bytes_within_image_boundaries() {
+        let (path, file) = create_test_image();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+
+        let result = reader.read_bytes(4, 4).unwrap();
+
+        assert_eq!(result, b"4567");
+
+        drop(reader);
+        drop(file);
+
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn rejects_read_into_outside_image() {
-        let (path, _file) = create_test_image();
+        let (path, file) = create_test_image();
 
         let mut reader = DiskImageReader::open(&path).unwrap();
         let mut buffer = [0u8; 8];
@@ -148,8 +177,58 @@ mod tests {
         assert!(reader.read_into(12, &mut buffer).is_err());
 
         drop(reader);
-        drop(_file);
+        drop(file);
 
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_read_bytes_outside_image_before_allocation() {
+        let (path, file) = create_test_image();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+
+        assert!(reader.read_bytes(0, usize::MAX).is_err());
+
+        drop(reader);
+        drop(file);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_offset_overflow() {
+        let (path, file) = create_test_image();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+
+        assert!(reader.read_bytes(u64::MAX, 1).is_err());
+
+        drop(reader);
+        drop(file);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reading_does_not_modify_source_image() {
+        let (path, file) = create_test_image();
+
+        let original = std::fs::read(&path).unwrap();
+
+        {
+            let mut reader = DiskImageReader::open(&path).unwrap();
+
+            let _ = reader.read_bytes(0, 8).unwrap();
+            let _ = reader.read_bytes(8, 8).unwrap();
+        }
+
+        let after_read = std::fs::read(&path).unwrap();
+
+        assert_eq!(original, after_read);
+
+        drop(file);
+
+        std::fs::remove_file(path).unwrap();
     }
 }
