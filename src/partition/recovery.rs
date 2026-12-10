@@ -3,6 +3,10 @@ use anyhow::{Context, Result};
 use crate::disk::reader::{DiskImageReader, SECTOR_SIZE};
 use crate::filesystem::{detector::FileSystem, metadata};
 
+use super::report::{
+    CandidateConfidence, PartitionCandidateReport, PartitionOverlap, PartitionRecoveryReport,
+};
+
 const CHUNK_SIZE: usize = 1024 * 1024;
 const SCAN_OVERLAP: usize = 2048;
 
@@ -283,26 +287,135 @@ fn format_uuid(uuid: &[u8; 16]) -> String {
     )
 }
 
+fn classify_candidate(candidate: &PartitionCandidate) -> CandidateConfidence {
+    match candidate.filesystem {
+        FileSystem::Fat32 | FileSystem::Apfs => {
+            if candidate.validation.starts_with("VALIDATED") {
+                CandidateConfidence::Validated
+            } else {
+                CandidateConfidence::SignatureOnly
+            }
+        }
+        FileSystem::ExFat => {
+            if candidate.validation.starts_with("VALIDATED") {
+                CandidateConfidence::Validated
+            } else if candidate.validation == "UNVERIFIED - exFAT main boot region only" {
+                CandidateConfidence::PartiallyValidated
+            } else {
+                CandidateConfidence::SignatureOnly
+            }
+        }
+        FileSystem::Ntfs => {
+            if candidate.validation == "UNVERIFIED - NTFS geometry validated" {
+                CandidateConfidence::PartiallyValidated
+            } else {
+                CandidateConfidence::SignatureOnly
+            }
+        }
+        _ => CandidateConfidence::SignatureOnly,
+    }
+}
+
+fn candidate_end_lba(candidate: &PartitionCandidate) -> Option<u64> {
+    let size = candidate.size_bytes?;
+
+    if size == 0 {
+        return None;
+    }
+
+    let sectors = size
+        .checked_add(SECTOR_SIZE - 1)?
+        .checked_div(SECTOR_SIZE)?;
+
+    candidate.start_lba.checked_add(sectors.checked_sub(1)?)
+}
+
+fn detect_overlaps(candidates: &[PartitionCandidate]) -> (Vec<PartitionOverlap>, Vec<Vec<u64>>) {
+    let mut overlaps = Vec::new();
+    let mut candidate_overlaps = vec![Vec::new(); candidates.len()];
+
+    for first in 0..candidates.len() {
+        let Some(first_end) = candidate_end_lba(&candidates[first]) else {
+            continue;
+        };
+
+        for second in (first + 1)..candidates.len() {
+            let Some(second_end) = candidate_end_lba(&candidates[second]) else {
+                continue;
+            };
+
+            let first_start = candidates[first].start_lba;
+            let second_start = candidates[second].start_lba;
+
+            let intersects = first_start <= second_end && second_start <= first_end;
+
+            if intersects {
+                overlaps.push(PartitionOverlap {
+                    first_start_lba: first_start,
+                    second_start_lba: second_start,
+                });
+
+                candidate_overlaps[first].push(second_start);
+                candidate_overlaps[second].push(first_start);
+            }
+        }
+    }
+
+    (overlaps, candidate_overlaps)
+}
+
+fn build_candidate_reports(
+    candidates: &[PartitionCandidate],
+    candidate_overlaps: &[Vec<u64>],
+) -> Vec<PartitionCandidateReport> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| PartitionCandidateReport {
+            start_lba: candidate.start_lba,
+            end_lba: candidate_end_lba(candidate),
+            filesystem: candidate.filesystem.to_string(),
+            size_bytes: candidate.size_bytes,
+            confidence: classify_candidate(candidate),
+            validation: candidate.validation.to_string(),
+            overlaps: candidate_overlaps[index].clone(),
+            apfs_uuid: candidate.apfs_uuid.as_ref().map(format_uuid),
+            apfs_xid: candidate.apfs_xid,
+        })
+        .collect()
+}
+
 pub fn run(path: &str) -> Result<()> {
     println!("\n=== PARTITION RECOVERY ===");
     println!("Source image: {path}");
     println!("Mode: Read-only filesystem signature scanning");
 
+    let reader = DiskImageReader::open(path)?;
+    let image_size = reader.size();
+
     let candidates = scan_image(path)?;
+
+    let (overlaps, candidate_overlaps) = detect_overlaps(&candidates);
+
+    let candidate_reports = build_candidate_reports(&candidates, &candidate_overlaps);
 
     println!("\nCandidates found: {}", candidates.len());
 
     if candidates.is_empty() {
         println!("No supported filesystem candidates found.");
-        return Ok(());
     }
 
     for (index, candidate) in candidates.iter().enumerate() {
         println!("\n#{}", index + 1);
         println!("Start LBA : {}", candidate.start_lba);
-        println!("Filesystem: {:?}", candidate.filesystem);
+        println!("Filesystem: {}", candidate.filesystem);
         println!("Size      : {}", format_size(candidate.size_bytes));
+        println!("Confidence: {:?}", classify_candidate(candidate));
         println!("Validation: {}", candidate.validation);
+
+        if let Some(end_lba) = candidate_end_lba(candidate) {
+            println!("End LBA   : {end_lba}");
+        }
 
         if let Some(backup_lba) = candidate.backup_lba {
             println!("Backup LBA: {backup_lba}");
@@ -315,13 +428,46 @@ pub fn run(path: &str) -> Result<()> {
         if let Some(xid) = candidate.apfs_xid {
             println!("APFS XID  : {xid}");
         }
+
+        if !candidate_overlaps[index].is_empty() {
+            println!(
+                "WARNING   : Overlaps with candidate(s) at LBA {:?}",
+                candidate_overlaps[index]
+            );
+        }
     }
 
+    let validated = candidate_reports
+        .iter()
+        .filter(|item| item.confidence == CandidateConfidence::Validated)
+        .count();
+
+    let partially_validated = candidate_reports
+        .iter()
+        .filter(|item| item.confidence == CandidateConfidence::PartiallyValidated)
+        .count();
+
+    let signature_only = candidate_reports
+        .iter()
+        .filter(|item| item.confidence == CandidateConfidence::SignatureOnly)
+        .count();
+
+    println!("\n=== SCAN SUMMARY ===");
+    println!("Validated           : {validated}");
+    println!("Partially validated : {partially_validated}");
+    println!("Signature only      : {signature_only}");
+    println!("Overlapping pairs   : {}", overlaps.len());
+
+    let report = PartitionRecoveryReport::new(path, image_size, candidate_reports, overlaps);
+
+    let report_path = super::report::write_report("partition-recovery-reports", &report)?;
+
+    println!("\nJSON report: {}", report_path.display());
+
     println!("\nNote:");
-    println!("- VALIDATED means implemented structural checks passed.");
-    println!("- It does not guarantee complete filesystem integrity.");
+    println!("- Validation does not guarantee complete filesystem integrity.");
+    println!("- Overlapping candidates are flagged, not automatically discarded.");
     println!("- APFS candidates with the same UUID are grouped together.");
-    println!("- APFS NXSB metadata and checksum checks passed on the tested real image.");
     println!("- No partition table or source image data was modified.");
 
     Ok(())
@@ -477,5 +623,177 @@ mod tests {
         assert_eq!(before, after);
 
         fs::remove_file(path).unwrap();
+    }
+
+    fn test_candidate(
+        start_lba: u64,
+        size_bytes: Option<u64>,
+        filesystem: FileSystem,
+        validation: &'static str,
+    ) -> PartitionCandidate {
+        PartitionCandidate {
+            start_lba,
+            filesystem,
+            size_bytes,
+            backup_lba: None,
+            validation,
+            apfs_uuid: None,
+            apfs_xid: None,
+        }
+    }
+
+    #[test]
+    fn classifies_candidates_by_validation_level() {
+        let fat32 = test_candidate(
+            2048,
+            Some(1024 * 1024),
+            FileSystem::Fat32,
+            "VALIDATED - FAT32 metadata",
+        );
+
+        let exfat_valid = test_candidate(
+            4096,
+            Some(1024 * 1024),
+            FileSystem::ExFat,
+            "VALIDATED - exFAT main and backup boot regions",
+        );
+
+        let exfat_partial = test_candidate(
+            6144,
+            Some(1024 * 1024),
+            FileSystem::ExFat,
+            "UNVERIFIED - exFAT main boot region only",
+        );
+
+        let ntfs = test_candidate(
+            8192,
+            Some(1024 * 1024),
+            FileSystem::Ntfs,
+            "UNVERIFIED - NTFS geometry validated",
+        );
+
+        let ext4 = test_candidate(
+            10240,
+            None,
+            FileSystem::Ext4,
+            "UNVERIFIED - filesystem signature only",
+        );
+
+        let apfs = test_candidate(
+            12288,
+            Some(1024 * 1024),
+            FileSystem::Apfs,
+            "VALIDATED - APFS NXSB metadata and checksum",
+        );
+
+        let fat32_unverified = test_candidate(
+            14336,
+            Some(1024 * 1024),
+            FileSystem::Fat32,
+            "UNVERIFIED - filesystem signature only",
+        );
+
+        let apfs_unverified = test_candidate(
+            16384,
+            Some(1024 * 1024),
+            FileSystem::Apfs,
+            "UNVERIFIED - filesystem signature only",
+        );
+
+        assert_eq!(classify_candidate(&apfs), CandidateConfidence::Validated);
+
+        assert_eq!(
+            classify_candidate(&fat32_unverified),
+            CandidateConfidence::SignatureOnly
+        );
+
+        assert_eq!(
+            classify_candidate(&apfs_unverified),
+            CandidateConfidence::SignatureOnly
+        );
+
+        assert_eq!(classify_candidate(&fat32), CandidateConfidence::Validated);
+        assert_eq!(
+            classify_candidate(&exfat_valid),
+            CandidateConfidence::Validated
+        );
+        assert_eq!(
+            classify_candidate(&exfat_partial),
+            CandidateConfidence::PartiallyValidated
+        );
+        assert_eq!(
+            classify_candidate(&ntfs),
+            CandidateConfidence::PartiallyValidated
+        );
+        assert_eq!(
+            classify_candidate(&ext4),
+            CandidateConfidence::SignatureOnly
+        );
+    }
+
+    #[test]
+    fn calculates_candidate_end_lba() {
+        let candidate = test_candidate(2048, Some(1024), FileSystem::Fat32, "Test");
+
+        assert_eq!(candidate_end_lba(&candidate), Some(2049));
+    }
+
+    #[test]
+    fn calculates_end_lba_for_partial_sector() {
+        let candidate = test_candidate(2048, Some(513), FileSystem::Fat32, "Test");
+
+        assert_eq!(candidate_end_lba(&candidate), Some(2049));
+    }
+
+    #[test]
+    fn rejects_end_lba_for_zero_or_unknown_size() {
+        let zero = test_candidate(2048, Some(0), FileSystem::Ext4, "Test");
+
+        let unknown = test_candidate(2048, None, FileSystem::Ext4, "Test");
+
+        assert_eq!(candidate_end_lba(&zero), None);
+        assert_eq!(candidate_end_lba(&unknown), None);
+    }
+
+    #[test]
+    fn detects_overlapping_candidates() {
+        let candidates = vec![
+            test_candidate(100, Some(1024), FileSystem::Fat32, "Test"),
+            test_candidate(101, Some(1024), FileSystem::Ntfs, "Test"),
+        ];
+
+        let (overlaps, candidate_overlaps) = detect_overlaps(&candidates);
+
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].first_start_lba, 100);
+        assert_eq!(overlaps[0].second_start_lba, 101);
+
+        assert_eq!(candidate_overlaps[0], vec![101]);
+        assert_eq!(candidate_overlaps[1], vec![100]);
+    }
+
+    #[test]
+    fn does_not_detect_overlap_for_adjacent_candidates() {
+        let candidates = vec![
+            test_candidate(100, Some(512), FileSystem::Fat32, "Test"),
+            test_candidate(101, Some(512), FileSystem::Ntfs, "Test"),
+        ];
+
+        let (overlaps, _) = detect_overlaps(&candidates);
+
+        assert!(overlaps.is_empty());
+    }
+
+    #[test]
+    fn ignores_candidates_with_unknown_size_during_overlap_detection() {
+        let candidates = vec![
+            test_candidate(100, None, FileSystem::Ext4, "Test"),
+            test_candidate(100, Some(4096), FileSystem::Fat32, "Test"),
+        ];
+
+        let (overlaps, candidate_overlaps) = detect_overlaps(&candidates);
+
+        assert!(overlaps.is_empty());
+        assert!(candidate_overlaps.iter().all(Vec::is_empty));
     }
 }

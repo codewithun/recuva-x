@@ -1,6 +1,7 @@
 pub mod gpt;
 pub mod mbr;
 pub mod recovery;
+pub mod report;
 
 use anyhow::Result;
 

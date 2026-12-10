@@ -11,3 +11,6 @@ __pycache__/
 
 # Local recovery output
 /deep-recovered/
+
+# Partition recovery reports
+/partition-recovery-reports/
