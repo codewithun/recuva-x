@@ -27,6 +27,8 @@ pub struct Fat32ClusterReader<'a> {
     reader: &'a mut DiskImageReader,
     metadata: Fat32Metadata,
     partition_offset: u64,
+    partition_end_bytes: u64,
+    volume_end_bytes: u64,
     fat_offset: u64,
     data_offset: u64,
 }
@@ -42,7 +44,23 @@ impl<'a> Fat32ClusterReader<'a> {
             .checked_mul(SECTOR_SIZE)
             .context("Partition offset overflow")?;
 
+        let partition_end_bytes = partition_offset
+            .checked_add(partition_size)
+            .context("Partition end overflow")?;
+
+        if partition_end_bytes > reader.size() {
+            bail!("FAT32 partition exceeds image boundaries");
+        }
+
         let metadata = fat32::read(reader, start_lba, partition_size)?;
+
+        let volume_end_bytes = partition_offset
+            .checked_add(metadata.volume_size_bytes)
+            .context("FAT32 volume end overflow")?;
+
+        if volume_end_bytes > partition_end_bytes || volume_end_bytes > reader.size() {
+            bail!("FAT32 volume exceeds partition or image boundaries");
+        }
 
         let bytes_per_sector = u64::from(metadata.bytes_per_sector);
 
@@ -53,6 +71,18 @@ impl<'a> Fat32ClusterReader<'a> {
                     .context("FAT offset overflow")?,
             )
             .context("FAT offset overflow")?;
+
+        let fat_size_bytes = u64::from(metadata.fat_size_sectors)
+            .checked_mul(bytes_per_sector)
+            .context("FAT size overflow")?;
+
+        let fat_end = fat_offset
+            .checked_add(fat_size_bytes)
+            .context("FAT end overflow")?;
+
+        if fat_end > volume_end_bytes {
+            bail!("FAT32 FAT region exceeds volume boundaries");
+        }
 
         let total_fat_sectors = u64::from(metadata.number_of_fats)
             .checked_mul(u64::from(metadata.fat_size_sectors))
@@ -70,10 +100,16 @@ impl<'a> Fat32ClusterReader<'a> {
             )
             .context("Data offset overflow")?;
 
+        if data_offset > volume_end_bytes {
+            bail!("FAT32 data region starts outside volume boundaries");
+        }
+
         Ok(Self {
             reader,
             metadata,
             partition_offset,
+            partition_end_bytes,
+            volume_end_bytes,
             fat_offset,
             data_offset,
         })
@@ -94,9 +130,23 @@ impl<'a> Fat32ClusterReader<'a> {
             .checked_mul(self.metadata.cluster_size_bytes)
             .context("Cluster offset overflow")?;
 
-        self.data_offset
+        let absolute_offset = self
+            .data_offset
             .checked_add(offset)
-            .context("Cluster offset overflow")
+            .context("Cluster offset overflow")?;
+
+        let cluster_end = absolute_offset
+            .checked_add(self.metadata.cluster_size_bytes)
+            .context("Cluster boundary overflow")?;
+
+        if cluster_end > self.partition_end_bytes
+            || cluster_end > self.volume_end_bytes
+            || cluster_end > self.reader.size()
+        {
+            bail!("FAT32 cluster exceeds partition, volume, or image boundaries");
+        }
+
+        Ok(absolute_offset)
     }
 
     /// Validate that a cluster belongs to the data region.
@@ -138,6 +188,27 @@ impl<'a> Fat32ClusterReader<'a> {
             .fat_offset
             .checked_add(entry_offset)
             .context("FAT entry absolute offset overflow")?;
+
+        let absolute_end = absolute_offset
+            .checked_add(FAT_ENTRY_SIZE)
+            .context("FAT entry absolute boundary overflow")?;
+
+        let fat_size_bytes = u64::from(self.metadata.fat_size_sectors)
+            .checked_mul(u64::from(self.metadata.bytes_per_sector))
+            .context("FAT size overflow")?;
+
+        let fat_end = self
+            .fat_offset
+            .checked_add(fat_size_bytes)
+            .context("FAT end overflow")?;
+
+        if absolute_end > fat_end
+            || absolute_end > self.partition_end_bytes
+            || absolute_end > self.volume_end_bytes
+            || absolute_end > self.reader.size()
+        {
+            bail!("FAT32 FAT entry exceeds partition, volume, or image boundaries");
+        }
 
         let bytes = self.reader.read_bytes(absolute_offset, 4)?;
 

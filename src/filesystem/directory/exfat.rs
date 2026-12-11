@@ -44,6 +44,7 @@ pub enum ExFatFatEntry {
 pub struct ExFatClusterReader<'a> {
     reader: &'a mut DiskImageReader,
     metadata: ExFatMetadata,
+    partition_end_bytes: u64,
     fat_offset_bytes: u64,
     heap_offset_bytes: u64,
     bitmap: Option<Vec<u8>>,
@@ -56,6 +57,20 @@ impl<'a> ExFatClusterReader<'a> {
         partition_size: u64,
     ) -> Result<Self> {
         let metadata = exfat::read(reader, start_lba, partition_size)?;
+
+        let partition_end_bytes = metadata
+            .partition_offset
+            .checked_add(partition_size)
+            .context("exFAT partition boundary overflow")?;
+
+        let volume_end_bytes = metadata
+            .partition_offset
+            .checked_add(metadata.volume_size_bytes)
+            .context("exFAT volume boundary overflow")?;
+
+        if volume_end_bytes > partition_end_bytes || partition_end_bytes > reader.size() {
+            bail!("exFAT volume exceeds partition or image boundaries");
+        }
 
         let active_fat_offset = u64::from(metadata.fat_offset)
             .checked_add(
@@ -86,6 +101,7 @@ impl<'a> ExFatClusterReader<'a> {
         Ok(Self {
             reader,
             metadata,
+            partition_end_bytes,
             fat_offset_bytes,
             heap_offset_bytes,
             bitmap: None,
@@ -140,8 +156,8 @@ impl<'a> ExFatClusterReader<'a> {
             .checked_add(self.metadata.volume_size_bytes)
             .context("exFAT volume boundary overflow")?;
 
-        if end > volume_end || end > self.reader.size() {
-            bail!("exFAT cluster is outside image boundaries.");
+        if end > self.partition_end_bytes || end > volume_end || end > self.reader.size() {
+            bail!("exFAT cluster exceeds partition, volume, or image boundaries");
         }
 
         Ok(offset)
@@ -183,8 +199,11 @@ impl<'a> ExFatClusterReader<'a> {
             .checked_add(fat_size)
             .context("exFAT FAT boundary overflow")?;
 
-        if entry_end > fat_end {
-            bail!("exFAT FAT entry is outside FAT boundaries.");
+        if entry_end > fat_end
+            || entry_end > self.partition_end_bytes
+            || entry_end > self.reader.size()
+        {
+            bail!("exFAT FAT entry exceeds partition or image boundaries");
         }
 
         let bytes = self.reader.read_bytes(entry_offset, 4)?;

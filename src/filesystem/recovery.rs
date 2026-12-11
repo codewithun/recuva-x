@@ -140,6 +140,23 @@ pub fn recover_directory_with_metadata(
     output_dir: impl AsRef<Path>,
     source_image: impl AsRef<Path>,
 ) -> Result<Vec<RecoveryRecord>> {
+    recover_directory_with_method(
+        reader,
+        start_cluster,
+        output_dir,
+        source_image,
+        RecoveryMethod::QuickRecovery,
+    )
+}
+
+/// Recover a directory using the specified recovery method.
+pub fn recover_directory_with_method(
+    reader: &mut Fat32ClusterReader<'_>,
+    start_cluster: u32,
+    output_dir: impl AsRef<Path>,
+    source_image: impl AsRef<Path>,
+    method: RecoveryMethod,
+) -> Result<Vec<RecoveryRecord>> {
     let output_dir = output_dir.as_ref();
 
     fs::create_dir_all(output_dir).context("Failed to create recovery directory")?;
@@ -154,6 +171,7 @@ pub fn recover_directory_with_metadata(
         &mut visited,
         &mut recovered_files,
         source_image.as_ref(),
+        method,
     )?;
 
     Ok(recovered_files)
@@ -179,6 +197,7 @@ fn recover_directory_recursive(
     visited: &mut HashSet<u32>,
     recovered_files: &mut Vec<RecoveryRecord>,
     source_image: &Path,
+    method: RecoveryMethod,
 ) -> Result<()> {
     if !visited.insert(start_cluster) {
         bail!("Circular directory reference detected at cluster {start_cluster}");
@@ -215,6 +234,7 @@ fn recover_directory_recursive(
                 visited,
                 recovered_files,
                 source_image,
+                method,
             )?;
         } else {
             let recovered = recover_file(reader, &entry, output_dir)?;
@@ -237,7 +257,7 @@ fn recover_directory_recursive(
                 } else {
                     None
                 },
-                RecoveryMethod::QuickRecovery,
+                method,
             ));
         }
     }

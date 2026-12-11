@@ -153,6 +153,27 @@ pub fn recover_directory_with_metadata(
     source_image: impl AsRef<Path>,
     settings: &Settings,
 ) -> Result<Vec<RecoveryRecord>> {
+    recover_directory_with_method(
+        reader,
+        start_cluster,
+        no_fat_chain,
+        output_dir,
+        source_image,
+        settings,
+        RecoveryMethod::QuickRecovery,
+    )
+}
+
+/// Recover an exFAT directory using the specified recovery method.
+pub fn recover_directory_with_method(
+    reader: &mut ExFatClusterReader<'_>,
+    start_cluster: u32,
+    no_fat_chain: bool,
+    output_dir: impl AsRef<Path>,
+    source_image: impl AsRef<Path>,
+    settings: &Settings,
+    method: RecoveryMethod,
+) -> Result<Vec<RecoveryRecord>> {
     let output_dir = output_dir.as_ref();
 
     fs::create_dir_all(output_dir).context("Failed to create exFAT recovery directory")?;
@@ -169,6 +190,7 @@ pub fn recover_directory_with_metadata(
         &mut recovered_files,
         source_image.as_ref(),
         settings,
+        method,
     )?;
 
     Ok(recovered_files)
@@ -207,6 +229,7 @@ fn recover_directory_recursive(
     recovered_files: &mut Vec<RecoveryRecord>,
     source_image: &Path,
     settings: &Settings,
+    method: RecoveryMethod,
 ) -> Result<()> {
     if !visited.insert(start_cluster) {
         bail!("Circular exFAT directory reference detected at cluster {start_cluster}");
@@ -238,6 +261,7 @@ fn recover_directory_recursive(
                 recovered_files,
                 source_image,
                 settings,
+                method,
             )?;
         } else {
             let output_path = recover_file(reader, &entry, output_dir, settings)?;
@@ -260,7 +284,7 @@ fn recover_directory_recursive(
                 } else {
                     None
                 },
-                RecoveryMethod::QuickRecovery,
+                method,
             ));
         }
     }
