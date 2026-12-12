@@ -1,7 +1,17 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use dialoguer::{Confirm, Select};
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use crate::config::load_settings;
 use crate::disk::reader::{DiskImageReader, SECTOR_SIZE};
-use crate::filesystem::{detector::FileSystem, metadata};
+use crate::filesystem::{
+    detector::FileSystem, directory::exfat::ExFatClusterReader,
+    directory::fat32::Fat32ClusterReader, metadata,
+    recovery::recover_directory_with_method as recover_fat32_directory,
+    recovery_exfat::recover_directory_with_method as recover_exfat_directory,
+};
+use crate::recovery::{RecoveryMethod, write_report as write_recovery_report};
 
 use super::report::{
     CandidateConfidence, PartitionCandidateReport, PartitionOverlap, PartitionRecoveryReport,
@@ -385,12 +395,237 @@ fn build_candidate_reports(
         .collect()
 }
 
+fn filesystem_recovery_name(filesystem: FileSystem) -> Option<&'static str> {
+    match filesystem {
+        FileSystem::Fat32 => Some("fat32"),
+        FileSystem::ExFat => Some("exfat"),
+        _ => None,
+    }
+}
+
+fn is_execution_candidate(
+    candidate: &PartitionCandidate,
+    overlaps: &[u64],
+    image_size: u64,
+) -> bool {
+    if !matches!(candidate.filesystem, FileSystem::Fat32 | FileSystem::ExFat) {
+        return false;
+    }
+
+    if classify_candidate(candidate) != CandidateConfidence::Validated {
+        return false;
+    }
+
+    if !overlaps.is_empty() {
+        return false;
+    }
+
+    let Some(size) = candidate.size_bytes.filter(|size| *size > 0) else {
+        return false;
+    };
+
+    let Some(start) = candidate.start_lba.checked_mul(SECTOR_SIZE) else {
+        return false;
+    };
+
+    start.checked_add(size).is_some_and(|end| end <= image_size)
+}
+
+fn create_partition_output_dir(start_lba: u64, filesystem: FileSystem) -> Result<PathBuf> {
+    let filesystem_name = filesystem_recovery_name(filesystem)
+        .context("Unsupported filesystem for partition recovery")?;
+
+    let parent = Path::new("partition-recovered");
+    fs::create_dir_all(parent).context("Failed to create partition recovery directory")?;
+
+    let base_name = format!("partition-{filesystem_name}-{start_lba}");
+    let mut sequence = 0u64;
+
+    loop {
+        let name = if sequence == 0 {
+            base_name.clone()
+        } else {
+            format!("{base_name}-{sequence:03}")
+        };
+
+        let output = parent.join(name);
+
+        match fs::create_dir(&output) {
+            Ok(()) => return Ok(output),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                sequence = sequence
+                    .checked_add(1)
+                    .context("Partition output directory sequence overflow")?;
+            }
+            Err(error) => {
+                return Err(error).context("Failed to create partition output directory");
+            }
+        }
+    }
+}
+
+fn revalidate_for_execution(
+    reader: &mut DiskImageReader,
+    candidate: &PartitionCandidate,
+    image_size: u64,
+) -> Result<PartitionCandidate> {
+    if !matches!(candidate.filesystem, FileSystem::Fat32 | FileSystem::ExFat) {
+        bail!("This filesystem does not have a recovery engine");
+    }
+
+    let original_size = candidate
+        .size_bytes
+        .filter(|size| *size > 0)
+        .context("Candidate has an unknown or zero partition size")?;
+
+    let start_offset = candidate
+        .start_lba
+        .checked_mul(SECTOR_SIZE)
+        .context("Partition start offset overflow")?;
+
+    let end_offset = start_offset
+        .checked_add(original_size)
+        .context("Partition end offset overflow")?;
+
+    if end_offset > image_size {
+        bail!("Partition exceeds the source image boundary");
+    }
+
+    let current = validate_candidate(reader, candidate.start_lba, candidate.filesystem)
+        .context("Partition metadata revalidation failed")?;
+
+    if current.filesystem != candidate.filesystem {
+        bail!("Filesystem changed since the initial scan");
+    }
+
+    if current.size_bytes != Some(original_size) {
+        bail!("Partition size changed since the initial scan");
+    }
+
+    if classify_candidate(&current) != CandidateConfidence::Validated {
+        bail!("Partition is no longer fully validated");
+    }
+
+    if candidate.filesystem == FileSystem::ExFat
+        && current.validation != "VALIDATED - exFAT main and backup boot regions"
+    {
+        bail!("exFAT backup boot region is not valid");
+    }
+
+    Ok(current)
+}
+
+fn execute_partition_recovery(
+    reader: &mut DiskImageReader,
+    source_image: &str,
+    candidate: &PartitionCandidate,
+    image_size: u64,
+) -> Result<()> {
+    let validated = revalidate_for_execution(reader, candidate, image_size)?;
+
+    let partition_size = validated
+        .size_bytes
+        .context("Validated partition size is missing")?;
+
+    println!("\nStarting partition recovery...");
+
+    let (output_dir, records) = match validated.filesystem {
+        FileSystem::Fat32 => {
+            let info = metadata::fat32::read(reader, validated.start_lba, partition_size)
+                .context("Failed to read FAT32 metadata before recovery")?;
+
+            let mut filesystem_reader =
+                Fat32ClusterReader::new(reader, validated.start_lba, partition_size)
+                    .context("Failed to initialize FAT32 reader")?;
+
+            let output_dir =
+                create_partition_output_dir(validated.start_lba, validated.filesystem)?;
+
+            println!("Output directory: {}", output_dir.display());
+
+            let records = recover_fat32_directory(
+                &mut filesystem_reader,
+                info.root_cluster,
+                &output_dir,
+                source_image,
+                RecoveryMethod::PartitionRecovery,
+            )
+            .context("FAT32 partition recovery failed")?;
+
+            (output_dir, records)
+        }
+
+        FileSystem::ExFat => {
+            let info = metadata::exfat::read(reader, validated.start_lba, partition_size)
+                .context("Failed to read exFAT metadata before recovery")?;
+
+            if !info.backup_boot_region_valid {
+                bail!("exFAT backup boot region failed validation");
+            }
+
+            let settings = load_settings().context("Failed to load recovery settings")?;
+
+            let mut filesystem_reader =
+                ExFatClusterReader::new(reader, validated.start_lba, partition_size)
+                    .context("Failed to initialize exFAT reader")?;
+
+            filesystem_reader
+                .load_allocation_bitmap()
+                .context("Failed to load exFAT allocation bitmap")?;
+
+            let output_dir =
+                create_partition_output_dir(validated.start_lba, validated.filesystem)?;
+
+            println!("Output directory: {}", output_dir.display());
+
+            let records = recover_exfat_directory(
+                &mut filesystem_reader,
+                info.root_cluster,
+                false,
+                &output_dir,
+                source_image,
+                &settings,
+                RecoveryMethod::PartitionRecovery,
+            )
+            .context("exFAT partition recovery failed")?;
+
+            (output_dir, records)
+        }
+
+        _ => bail!("Unsupported filesystem for partition recovery"),
+    };
+
+    println!("\n=== PARTITION RECOVERY RESULT ===");
+    println!("Recovered files: {}", records.len());
+
+    let total_size = records
+        .iter()
+        .map(|record| record.size_bytes)
+        .fold(0u64, u64::saturating_add);
+
+    println!("Recovered size : {}", format_size(Some(total_size)));
+
+    match write_recovery_report(&output_dir, &records) {
+        Ok(report_path) => {
+            println!("Recovery report: {}", report_path.display());
+        }
+        Err(error) => {
+            eprintln!("WARNING: Failed to write recovery report: {error:#}");
+            eprintln!("Recovered files remain in the output directory.");
+        }
+    }
+
+    println!("Output directory: {}", output_dir.display());
+
+    Ok(())
+}
+
 pub fn run(path: &str) -> Result<()> {
     println!("\n=== PARTITION RECOVERY ===");
     println!("Source image: {path}");
     println!("Mode: Read-only filesystem signature scanning");
 
-    let reader = DiskImageReader::open(path)?;
+    let mut reader = DiskImageReader::open(path)?;
     let image_size = reader.size();
 
     let candidates = scan_image(path)?;
@@ -462,13 +697,70 @@ pub fn run(path: &str) -> Result<()> {
 
     let report_path = super::report::write_report("partition-recovery-reports", &report)?;
 
-    println!("\nJSON report: {}", report_path.display());
+    println!("\nJSON scan report: {}", report_path.display());
 
-    println!("\nNote:");
-    println!("- Validation does not guarantee complete filesystem integrity.");
-    println!("- Overlapping candidates are flagged, not automatically discarded.");
-    println!("- APFS candidates with the same UUID are grouped together.");
-    println!("- No partition table or source image data was modified.");
+    let eligible: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            is_execution_candidate(candidate, &candidate_overlaps[index], image_size)
+                .then_some(index)
+        })
+        .collect();
+
+    if eligible.is_empty() {
+        println!("\nNo fully validated, non-overlapping FAT32/exFAT candidate is eligible.");
+        println!("No partition recovery was executed.");
+        println!("\nNote:");
+        println!("- APFS, NTFS, and Ext4 remain scan-only.");
+        println!("- Partially validated and overlapping candidates cannot be recovered.");
+        println!("- The source image was opened read-only.");
+        return Ok(());
+    }
+
+    println!("\n=== RECOVERABLE PARTITIONS ===");
+
+    let labels: Vec<String> = eligible
+        .iter()
+        .map(|index| {
+            let candidate = &candidates[*index];
+            format!(
+                "{} | Start LBA {} | {}",
+                candidate.filesystem,
+                candidate.start_lba,
+                format_size(candidate.size_bytes),
+            )
+        })
+        .collect();
+
+    let selected = Select::new()
+        .with_prompt("Select a partition to recover")
+        .items(&labels)
+        .default(0)
+        .interact()?;
+
+    let candidate = &candidates[eligible[selected]];
+
+    println!("\n=== RECOVERY CONFIRMATION ===");
+    println!("Source image : {path}");
+    println!("Filesystem   : {}", candidate.filesystem);
+    println!("Start LBA    : {}", candidate.start_lba);
+    println!("Partition size: {}", format_size(candidate.size_bytes));
+    println!("Method       : PartitionRecovery");
+
+    let confirmed = Confirm::new()
+        .with_prompt("Execute recovery into a new, non-overwriting output directory?")
+        .default(false)
+        .interact()?;
+
+    if !confirmed {
+        println!("Recovery cancelled. No partition files were recovered.");
+        return Ok(());
+    }
+
+    execute_partition_recovery(&mut reader, path, candidate, image_size)?;
+
+    println!("\nPartition recovery completed.");
 
     Ok(())
 }

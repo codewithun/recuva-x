@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum RecoveryMethod {
     QuickRecovery,
     DeepRecovery,
+    PartitionRecovery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

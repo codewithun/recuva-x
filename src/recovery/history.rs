@@ -208,6 +208,7 @@ fn method_name(method: super::metadata::RecoveryMethod) -> &'static str {
     match method {
         super::metadata::RecoveryMethod::QuickRecovery => "QUICK RECOVERY",
         super::metadata::RecoveryMethod::DeepRecovery => "DEEP RECOVERY",
+        super::metadata::RecoveryMethod::PartitionRecovery => "PARTITION RECOVERY",
     }
 }
 
