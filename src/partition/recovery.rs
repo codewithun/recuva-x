@@ -3,7 +3,7 @@ use dialoguer::{Confirm, Select};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::load_settings;
+use crate::config::{Settings, load_settings};
 use crate::disk::reader::{DiskImageReader, SECTOR_SIZE};
 use crate::filesystem::{
     detector::FileSystem, directory::exfat::ExFatClusterReader,
@@ -431,12 +431,15 @@ fn is_execution_candidate(
     start.checked_add(size).is_some_and(|end| end <= image_size)
 }
 
-fn create_partition_output_dir(start_lba: u64, filesystem: FileSystem) -> Result<PathBuf> {
+fn create_partition_output_dir(
+    output_root: &Path,
+    start_lba: u64,
+    filesystem: FileSystem,
+) -> Result<PathBuf> {
     let filesystem_name = filesystem_recovery_name(filesystem)
         .context("Unsupported filesystem for partition recovery")?;
 
-    let parent = Path::new("partition-recovered");
-    fs::create_dir_all(parent).context("Failed to create partition recovery directory")?;
+    fs::create_dir_all(output_root).context("Failed to create partition recovery directory")?;
 
     let base_name = format!("partition-{filesystem_name}-{start_lba}");
     let mut sequence = 0u64;
@@ -448,7 +451,7 @@ fn create_partition_output_dir(start_lba: u64, filesystem: FileSystem) -> Result
             format!("{base_name}-{sequence:03}")
         };
 
-        let output = parent.join(name);
+        let output = output_root.join(name);
 
         match fs::create_dir(&output) {
             Ok(()) => return Ok(output),
@@ -471,6 +474,10 @@ fn revalidate_for_execution(
 ) -> Result<PartitionCandidate> {
     if !matches!(candidate.filesystem, FileSystem::Fat32 | FileSystem::ExFat) {
         bail!("This filesystem does not have a recovery engine");
+    }
+
+    if classify_candidate(candidate) != CandidateConfidence::Validated {
+        bail!("Only fully validated candidates can be executed");
     }
 
     let original_size = candidate
@@ -521,6 +528,32 @@ fn execute_partition_recovery(
     candidate: &PartitionCandidate,
     image_size: u64,
 ) -> Result<()> {
+    let settings = if candidate.filesystem == FileSystem::ExFat {
+        Some(load_settings().context("Failed to load recovery settings")?)
+    } else {
+        None
+    };
+
+    execute_partition_recovery_with_options(
+        reader,
+        source_image,
+        candidate,
+        image_size,
+        Path::new("partition-recovered"),
+        settings.as_ref(),
+    )?;
+
+    Ok(())
+}
+
+fn execute_partition_recovery_with_options(
+    reader: &mut DiskImageReader,
+    source_image: &str,
+    candidate: &PartitionCandidate,
+    image_size: u64,
+    output_root: &Path,
+    settings: Option<&Settings>,
+) -> Result<PathBuf> {
     let validated = revalidate_for_execution(reader, candidate, image_size)?;
 
     let partition_size = validated
@@ -538,8 +571,11 @@ fn execute_partition_recovery(
                 Fat32ClusterReader::new(reader, validated.start_lba, partition_size)
                     .context("Failed to initialize FAT32 reader")?;
 
-            let output_dir =
-                create_partition_output_dir(validated.start_lba, validated.filesystem)?;
+            let output_dir = create_partition_output_dir(
+                output_root,
+                validated.start_lba,
+                validated.filesystem,
+            )?;
 
             println!("Output directory: {}", output_dir.display());
 
@@ -563,7 +599,7 @@ fn execute_partition_recovery(
                 bail!("exFAT backup boot region failed validation");
             }
 
-            let settings = load_settings().context("Failed to load recovery settings")?;
+            let settings = settings.context("Recovery settings are required for exFAT recovery")?;
 
             let mut filesystem_reader =
                 ExFatClusterReader::new(reader, validated.start_lba, partition_size)
@@ -573,8 +609,11 @@ fn execute_partition_recovery(
                 .load_allocation_bitmap()
                 .context("Failed to load exFAT allocation bitmap")?;
 
-            let output_dir =
-                create_partition_output_dir(validated.start_lba, validated.filesystem)?;
+            let output_dir = create_partition_output_dir(
+                output_root,
+                validated.start_lba,
+                validated.filesystem,
+            )?;
 
             println!("Output directory: {}", output_dir.display());
 
@@ -584,7 +623,7 @@ fn execute_partition_recovery(
                 false,
                 &output_dir,
                 source_image,
-                &settings,
+                settings,
                 RecoveryMethod::PartitionRecovery,
             )
             .context("exFAT partition recovery failed")?;
@@ -617,7 +656,7 @@ fn execute_partition_recovery(
 
     println!("Output directory: {}", output_dir.display());
 
-    Ok(())
+    Ok(output_dir)
 }
 
 pub fn run(path: &str) -> Result<()> {
@@ -1024,6 +1063,36 @@ mod tests {
     }
 
     #[test]
+    fn rejects_partially_validated_candidate_for_execution() {
+        let path = temporary_image_path();
+        fs::write(&path, vec![0u8; 4 * 1024 * 1024]).unwrap();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = [
+            test_candidate(
+                2048,
+                Some(1024 * 1024),
+                FileSystem::ExFat,
+                "UNVERIFIED - exFAT main boot region only",
+            ),
+            test_candidate(
+                2048,
+                Some(1024 * 1024),
+                FileSystem::Fat32,
+                "UNVERIFIED - filesystem signature only",
+            ),
+        ];
+
+        for candidate in &candidates {
+            assert!(revalidate_for_execution(&mut reader, candidate, image_size).is_err());
+        }
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn calculates_candidate_end_lba() {
         let candidate = test_candidate(2048, Some(1024), FileSystem::Fat32, "Test");
 
@@ -1087,5 +1156,512 @@ mod tests {
 
         assert!(overlaps.is_empty());
         assert!(candidate_overlaps.iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn execution_candidate_requires_validated_supported_partition() {
+        let image_size = 4 * 1024 * 1024;
+
+        let valid_fat32 = test_candidate(
+            2048,
+            Some(1024 * 1024),
+            FileSystem::Fat32,
+            "VALIDATED - FAT32 metadata",
+        );
+
+        let valid_exfat = test_candidate(
+            4096,
+            Some(1024 * 1024),
+            FileSystem::ExFat,
+            "VALIDATED - exFAT main and backup boot regions",
+        );
+
+        let partial_exfat = test_candidate(
+            2048,
+            Some(1024 * 1024),
+            FileSystem::ExFat,
+            "UNVERIFIED - exFAT main boot region only",
+        );
+
+        let signature_only = test_candidate(
+            2048,
+            Some(1024 * 1024),
+            FileSystem::Fat32,
+            "UNVERIFIED - filesystem signature only",
+        );
+
+        let unknown_size =
+            test_candidate(2048, None, FileSystem::Fat32, "VALIDATED - FAT32 metadata");
+
+        let zero_size = test_candidate(
+            2048,
+            Some(0),
+            FileSystem::Fat32,
+            "VALIDATED - FAT32 metadata",
+        );
+
+        let unsupported = test_candidate(
+            2048,
+            Some(1024 * 1024),
+            FileSystem::Ntfs,
+            "VALIDATED - NTFS metadata",
+        );
+
+        let outside_image = test_candidate(
+            8192,
+            Some(1024 * 1024),
+            FileSystem::Fat32,
+            "VALIDATED - FAT32 metadata",
+        );
+
+        assert!(is_execution_candidate(&valid_fat32, &[], image_size));
+        assert!(is_execution_candidate(&valid_exfat, &[], image_size));
+
+        for candidate in [
+            &partial_exfat,
+            &signature_only,
+            &unknown_size,
+            &zero_size,
+            &unsupported,
+            &outside_image,
+        ] {
+            assert!(!is_execution_candidate(candidate, &[], image_size));
+        }
+
+        assert!(!is_execution_candidate(
+            &valid_fat32,
+            &[valid_fat32.start_lba],
+            image_size
+        ));
+    }
+
+    const E2E_PARTITION_LBA: u64 = 2;
+    const E2E_SECTOR_SIZE: usize = 512;
+    const E2E_FAT32_PARTITION_SIZE: usize = 1024 * 1024;
+
+    fn e2e_output_root(image_path: &str) -> PathBuf {
+        PathBuf::from(format!("{image_path}.output"))
+    }
+
+    fn write_fat32_entry(image: &mut [u8], cluster: u32, value: u32) {
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+        let entry_offset = (cluster * 4) as usize;
+
+        // First FAT copy.
+        let first_fat = partition_offset + 32 * E2E_SECTOR_SIZE;
+        image[first_fat + entry_offset..first_fat + entry_offset + 4]
+            .copy_from_slice(&value.to_le_bytes());
+
+        // Second FAT copy.
+        let second_fat = partition_offset + 36 * E2E_SECTOR_SIZE;
+        image[second_fat + entry_offset..second_fat + entry_offset + 4]
+            .copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn e2e_fat32_cluster_offset(cluster: u32) -> usize {
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+        let data_sector = 40 + (cluster - 2) as usize * 8;
+
+        partition_offset + data_sector * E2E_SECTOR_SIZE
+    }
+
+    fn write_fat32_directory_entry(
+        directory: &mut [u8],
+        index: usize,
+        name: &[u8; 11],
+        attributes: u8,
+        first_cluster: u32,
+        size: u32,
+    ) {
+        let offset = index * 32;
+        let entry = &mut directory[offset..offset + 32];
+
+        entry.fill(0);
+        entry[0..11].copy_from_slice(name);
+        entry[11] = attributes;
+        entry[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(first_cluster as u16).to_le_bytes());
+        entry[28..32].copy_from_slice(&size.to_le_bytes());
+    }
+
+    fn create_e2e_fat32_image() -> (String, Vec<u8>, Vec<u8>) {
+        let path = temporary_image_path();
+
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+        let mut image = vec![0u8; partition_offset + E2E_FAT32_PARTITION_SIZE + 4096];
+
+        let boot = &mut image[partition_offset..partition_offset + 512];
+
+        boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot[13] = 8;
+        boot[14..16].copy_from_slice(&32u16.to_le_bytes());
+        boot[16] = 2;
+        boot[17..19].copy_from_slice(&0u16.to_le_bytes());
+        boot[19..21].copy_from_slice(&0u16.to_le_bytes());
+        boot[22..24].copy_from_slice(&0u16.to_le_bytes());
+        boot[32..36].copy_from_slice(&2048u32.to_le_bytes());
+        boot[36..40].copy_from_slice(&4u32.to_le_bytes());
+        boot[44..48].copy_from_slice(&2u32.to_le_bytes());
+        boot[82..90].copy_from_slice(b"FAT32   ");
+        boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        const EOC: u32 = 0x0FFF_FFFF;
+
+        for cluster in [2, 4, 5] {
+            write_fat32_entry(&mut image, cluster, EOC);
+        }
+
+        // Root directory: DOCS/
+        let root_offset = e2e_fat32_cluster_offset(2);
+
+        write_fat32_directory_entry(
+            &mut image[root_offset..root_offset + 4096],
+            0,
+            b"DOCS       ",
+            0x10,
+            4,
+            0,
+        );
+
+        // DOCS directory: HELLO.TXT
+        let docs_offset = e2e_fat32_cluster_offset(4);
+        let expected = b"partition recovery e2e\n";
+
+        write_fat32_directory_entry(
+            &mut image[docs_offset..docs_offset + 4096],
+            0,
+            b"HELLO   TXT",
+            0x20,
+            5,
+            expected.len() as u32,
+        );
+
+        // File data.
+        let file_offset = e2e_fat32_cluster_offset(5);
+        image[file_offset..file_offset + expected.len()].copy_from_slice(expected);
+
+        (path, image, expected.to_vec())
+    }
+
+    fn write_exfat_entry_set(
+        directory: &mut [u8],
+        offset: usize,
+        name: &str,
+        attributes: u16,
+        first_cluster: u32,
+        data_length: u64,
+    ) -> usize {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let filename_entries = name_units.len().div_ceil(15);
+        let secondary_count = 1 + filename_entries;
+        let total_length = (1 + secondary_count) * 32;
+
+        let set = &mut directory[offset..offset + total_length];
+        set.fill(0);
+
+        // File directory entry.
+        set[0] = 0x85;
+        set[1] = secondary_count as u8;
+        set[4..6].copy_from_slice(&attributes.to_le_bytes());
+
+        // Stream extension.
+        let stream = &mut set[32..64];
+        stream[0] = 0xC0;
+        stream[1] = 0x02; // NoFatChain = false.
+        stream[3] = name_units.len() as u8;
+        stream[8..16].copy_from_slice(&data_length.to_le_bytes());
+        stream[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+        stream[24..32].copy_from_slice(&data_length.to_le_bytes());
+
+        // Filename entries.
+        for entry_index in 0..filename_entries {
+            let entry_offset = 64 + entry_index * 32;
+            let entry = &mut set[entry_offset..entry_offset + 32];
+
+            entry[0] = 0xC1;
+
+            for character_index in 0..15 {
+                let name_index = entry_index * 15 + character_index;
+
+                if let Some(unit) = name_units.get(name_index) {
+                    let position = 2 + character_index * 2;
+                    entry[position..position + 2].copy_from_slice(&unit.to_le_bytes());
+                }
+            }
+        }
+
+        // Entry-set checksum excludes checksum bytes 2 and 3.
+        let mut checksum = 0u16;
+
+        for (index, byte) in set.iter().enumerate() {
+            if index == 2 || index == 3 {
+                continue;
+            }
+
+            checksum = checksum.rotate_right(1).wrapping_add(u16::from(*byte));
+        }
+
+        set[2..4].copy_from_slice(&checksum.to_le_bytes());
+
+        total_length
+    }
+
+    fn create_e2e_exfat_boot_region() -> Vec<u8> {
+        let mut region = vec![0u8; 12 * E2E_SECTOR_SIZE];
+
+        region[3..11].copy_from_slice(b"EXFAT   ");
+        region[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+        region[72..80].copy_from_slice(&72u64.to_le_bytes());
+        region[80..84].copy_from_slice(&24u32.to_le_bytes());
+        region[84..88].copy_from_slice(&1u32.to_le_bytes());
+        region[88..92].copy_from_slice(&25u32.to_le_bytes());
+        region[92..96].copy_from_slice(&8u32.to_le_bytes());
+        region[96..100].copy_from_slice(&2u32.to_le_bytes());
+
+        region[108] = 9; // BytesPerSectorShift = 512.
+        region[109] = 0; // SectorsPerClusterShift = 0.
+        region[110] = 1; // NumberOfFats.
+
+        let mut checksum = 0u32;
+
+        for (index, byte) in region[..11 * E2E_SECTOR_SIZE].iter().enumerate() {
+            if index == 106 || index == 107 || index == 112 {
+                continue;
+            }
+
+            checksum = checksum.rotate_right(1).wrapping_add(u32::from(*byte));
+        }
+
+        let checksum_sector = 11 * E2E_SECTOR_SIZE;
+
+        for chunk in region[checksum_sector..].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&checksum.to_le_bytes());
+        }
+
+        region
+    }
+
+    fn create_e2e_exfat_image() -> (String, Vec<u8>, Vec<u8>) {
+        let path = temporary_image_path();
+
+        // Keep the raw image larger than the scanner's minimum scan window.
+        let mut image = vec![0u8; 1024 * 1024 + 4096];
+
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+        let boot_region = create_e2e_exfat_boot_region();
+
+        // Main and backup boot regions.
+        image[partition_offset..partition_offset + boot_region.len()].copy_from_slice(&boot_region);
+
+        let backup_offset = partition_offset + 12 * E2E_SECTOR_SIZE;
+        image[backup_offset..backup_offset + boot_region.len()].copy_from_slice(&boot_region);
+
+        // FAT: clusters 2, 3 and 4 are allocated and terminated.
+        let fat_offset = partition_offset + 24 * E2E_SECTOR_SIZE;
+
+        for cluster in [2u32, 3, 4] {
+            let offset = fat_offset + cluster as usize * 4;
+
+            image[offset..offset + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        }
+
+        let cluster_offset =
+            |cluster: u32| partition_offset + (25 + (cluster - 2) as usize) * E2E_SECTOR_SIZE;
+
+        // Root directory cluster 2.
+        let root_offset = cluster_offset(2);
+
+        // Allocation bitmap entry.
+        let bitmap_entry = &mut image[root_offset..root_offset + 32];
+        bitmap_entry[0] = 0x81;
+        bitmap_entry[1] = 0;
+        bitmap_entry[20..24].copy_from_slice(&3u32.to_le_bytes());
+        bitmap_entry[24..32].copy_from_slice(&1u64.to_le_bytes());
+
+        // hello.txt in the root directory.
+        let expected = b"HELLO";
+        let entry_length = write_exfat_entry_set(
+            &mut image[root_offset..root_offset + 512],
+            32,
+            "hello.txt",
+            0x20,
+            4,
+            expected.len() as u64,
+        );
+
+        assert!(entry_length > 0);
+
+        // Allocation bitmap: clusters 2, 3 and 4 are allocated.
+        let bitmap_offset = cluster_offset(3);
+        image[bitmap_offset] = 0b0000_0111;
+
+        // File content in cluster 4.
+        let file_offset = cluster_offset(4);
+        image[file_offset..file_offset + expected.len()].copy_from_slice(expected);
+
+        (path, image, expected.to_vec())
+    }
+
+    fn assert_partition_recovery_method(output_dir: &Path) {
+        let report = fs::read_dir(output_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .expect("Recovery report JSON should exist");
+
+        let contents = fs::read_to_string(report).unwrap();
+
+        assert!(
+            contents.contains("partition_recovery"),
+            "Recovery report should identify PartitionRecovery"
+        );
+    }
+
+    #[test]
+    fn e2e_fat32_partition_recovery_recovers_nested_file_without_modifying_source() {
+        let (path, image, expected) = create_e2e_fat32_image();
+
+        fs::write(&path, &image).unwrap();
+
+        let original = fs::read(&path).unwrap();
+        let output_root = e2e_output_root(&path);
+
+        fs::create_dir_all(&output_root).unwrap();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = scan_image(&path).unwrap();
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.filesystem == FileSystem::Fat32)
+            .expect("Scanner should discover the FAT32 partition");
+
+        assert_eq!(candidate.start_lba, E2E_PARTITION_LBA);
+        assert_eq!(
+            classify_candidate(candidate),
+            CandidateConfidence::Validated
+        );
+
+        assert!(is_execution_candidate(candidate, &[], image_size));
+
+        let first_output = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            candidate,
+            image_size,
+            &output_root,
+            None,
+        )
+        .unwrap();
+
+        let recovered_file = first_output.join("DOCS").join("HELLO.TXT");
+
+        assert_eq!(fs::read(&recovered_file).unwrap(), expected);
+
+        assert_partition_recovery_method(&first_output);
+
+        // A second execution must use a different output directory.
+        let second_output = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            candidate,
+            image_size,
+            &output_root,
+            None,
+        )
+        .unwrap();
+
+        assert_ne!(first_output, second_output);
+
+        // The first recovery must remain unchanged.
+        assert_eq!(fs::read(&recovered_file).unwrap(), expected);
+
+        drop(reader);
+
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_dir_all(output_root).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn e2e_exfat_partition_recovery_recovers_file_without_modifying_source() {
+        let (path, image, expected) = create_e2e_exfat_image();
+
+        fs::write(&path, &image).unwrap();
+
+        let original = fs::read(&path).unwrap();
+        let output_root = e2e_output_root(&path);
+
+        fs::create_dir_all(&output_root).unwrap();
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = scan_image(&path).unwrap();
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.filesystem == FileSystem::ExFat)
+            .expect("Scanner should discover the exFAT partition");
+
+        assert_eq!(candidate.start_lba, E2E_PARTITION_LBA);
+        assert_eq!(
+            classify_candidate(candidate),
+            CandidateConfidence::Validated
+        );
+
+        assert_eq!(
+            candidate.validation,
+            "VALIDATED - exFAT main and backup boot regions"
+        );
+
+        assert!(is_execution_candidate(candidate, &[], image_size));
+
+        let settings = Settings::default();
+
+        let first_output = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            candidate,
+            image_size,
+            &output_root,
+            Some(&settings),
+        )
+        .unwrap();
+
+        let recovered_file = first_output.join("hello.txt");
+
+        assert_eq!(fs::read(&recovered_file).unwrap(), expected);
+
+        assert_partition_recovery_method(&first_output);
+
+        // Re-running must not overwrite the first recovery.
+        let second_output = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            candidate,
+            image_size,
+            &output_root,
+            Some(&settings),
+        )
+        .unwrap();
+
+        assert_ne!(first_output, second_output);
+        assert_eq!(fs::read(&recovered_file).unwrap(), expected);
+
+        drop(reader);
+
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_dir_all(output_root).unwrap();
+        fs::remove_file(path).unwrap();
     }
 }
