@@ -527,6 +527,7 @@ fn execute_partition_recovery(
     source_image: &str,
     candidate: &PartitionCandidate,
     image_size: u64,
+    overlapping_start_lbas: &[u64],
 ) -> Result<()> {
     let settings = if candidate.filesystem == FileSystem::ExFat {
         Some(load_settings().context("Failed to load recovery settings")?)
@@ -539,6 +540,7 @@ fn execute_partition_recovery(
         source_image,
         candidate,
         image_size,
+        overlapping_start_lbas,
         Path::new("partition-recovered"),
         settings.as_ref(),
     )?;
@@ -551,9 +553,13 @@ fn execute_partition_recovery_with_options(
     source_image: &str,
     candidate: &PartitionCandidate,
     image_size: u64,
+    overlapping_start_lbas: &[u64],
     output_root: &Path,
     settings: Option<&Settings>,
 ) -> Result<PathBuf> {
+    if !overlapping_start_lbas.is_empty() {
+        bail!("Overlapping partition candidates cannot be recovered");
+    }
     let validated = revalidate_for_execution(reader, candidate, image_size)?;
 
     let partition_size = validated
@@ -797,7 +803,13 @@ pub fn run(path: &str) -> Result<()> {
         return Ok(());
     }
 
-    execute_partition_recovery(&mut reader, path, candidate, image_size)?;
+    execute_partition_recovery(
+        &mut reader,
+        path,
+        candidate,
+        image_size,
+        &candidate_overlaps[eligible[selected]],
+    )?;
 
     println!("\nPartition recovery completed.");
 
@@ -809,7 +821,7 @@ mod tests {
     use super::*;
 
     use std::fs::{self, OpenOptions};
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1556,6 +1568,7 @@ mod tests {
             &path,
             candidate,
             image_size,
+            &[],
             &output_root,
             None,
         )
@@ -1573,6 +1586,7 @@ mod tests {
             &path,
             candidate,
             image_size,
+            &[],
             &output_root,
             None,
         )
@@ -1632,6 +1646,7 @@ mod tests {
             &path,
             candidate,
             image_size,
+            &[],
             &output_root,
             Some(&settings),
         )
@@ -1649,6 +1664,7 @@ mod tests {
             &path,
             candidate,
             image_size,
+            &[],
             &output_root,
             Some(&settings),
         )
@@ -1662,6 +1678,172 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
 
         fs::remove_dir_all(output_root).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn e2e_rejects_overlapping_partition_without_creating_output() {
+        let (path, image, _) = create_e2e_fat32_image();
+        fs::write(&path, &image).unwrap();
+
+        let output_root = e2e_output_root(&path);
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = scan_image(&path).unwrap();
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.filesystem == FileSystem::Fat32)
+            .expect("FAT32 candidate should exist")
+            .clone();
+
+        let mut overlapping = candidate.clone();
+        overlapping.start_lba += 1;
+
+        let (_, candidate_overlaps) = detect_overlaps(&[candidate.clone(), overlapping]);
+
+        assert!(!candidate_overlaps[0].is_empty());
+
+        let original = fs::read(&path).unwrap();
+
+        let result = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            &candidate,
+            image_size,
+            &candidate_overlaps[0],
+            &output_root,
+            None,
+        );
+
+        assert!(result.is_err());
+        assert!(
+            !output_root.exists(),
+            "Rejected recovery must not create output directory"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        drop(reader);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn e2e_rejects_fat32_metadata_mutation_after_scan() {
+        let (path, image, _) = create_e2e_fat32_image();
+        fs::write(&path, &image).unwrap();
+
+        let output_root = e2e_output_root(&path);
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = scan_image(&path).unwrap();
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.filesystem == FileSystem::Fat32)
+            .expect("FAT32 candidate should exist")
+            .clone();
+
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+
+        // Corrupt sectors-per-cluster after scanning.
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        file.seek(SeekFrom::Start((partition_offset + 13) as u64))
+            .unwrap();
+        file.write_all(&[0]).unwrap();
+        file.flush().unwrap();
+        drop(file);
+
+        let mutated_source = fs::read(&path).unwrap();
+
+        let result = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            &candidate,
+            image_size,
+            &[],
+            &output_root,
+            None,
+        );
+
+        assert!(result.is_err());
+        assert!(
+            !output_root.exists(),
+            "Failed revalidation must not create output directory"
+        );
+        assert_eq!(fs::read(&path).unwrap(), mutated_source);
+
+        drop(reader);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn e2e_rejects_exfat_backup_mutation_after_scan() {
+        let (path, image, _) = create_e2e_exfat_image();
+        fs::write(&path, &image).unwrap();
+
+        let output_root = e2e_output_root(&path);
+
+        let mut reader = DiskImageReader::open(&path).unwrap();
+        let image_size = reader.size();
+
+        let candidates = scan_image(&path).unwrap();
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.filesystem == FileSystem::ExFat)
+            .expect("exFAT candidate should exist")
+            .clone();
+
+        let partition_offset = (E2E_PARTITION_LBA as usize) * E2E_SECTOR_SIZE;
+
+        // Corrupt the checksum sector in the backup boot region.
+        let backup_checksum_offset = partition_offset + 23 * E2E_SECTOR_SIZE;
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+
+        file.seek(SeekFrom::Start(backup_checksum_offset as u64))
+            .unwrap();
+
+        let mut checksum_byte = [0u8; 1];
+        file.read_exact(&mut checksum_byte).unwrap();
+
+        checksum_byte[0] ^= 0x01;
+
+        file.seek(SeekFrom::Start(backup_checksum_offset as u64))
+            .unwrap();
+        file.write_all(&checksum_byte).unwrap();
+        file.flush().unwrap();
+        drop(file);
+
+        let mutated_source = fs::read(&path).unwrap();
+
+        let result = execute_partition_recovery_with_options(
+            &mut reader,
+            &path,
+            &candidate,
+            image_size,
+            &[],
+            &output_root,
+            Some(&Settings::default()),
+        );
+
+        assert!(result.is_err());
+        assert!(
+            !output_root.exists(),
+            "Failed revalidation must not create output directory"
+        );
+        assert_eq!(fs::read(&path).unwrap(), mutated_source);
+
+        drop(reader);
         fs::remove_file(path).unwrap();
     }
 }
